@@ -13,8 +13,8 @@ GitHub 单个附件上限 2 GiB，所以主包拆成两个文件：
 
 | 文件 | 用途 | 必须？ |
 |---|---|---|
-| `大肥鱼直播控制台-<版本>-基础包.zip` | 程序本体，解压到英文短路径 | **必须** |
-| `桌宠角色包-<版本>.zip` | 解压到 `<运行目录>\_vendor\dsh-pet\`，得到 `characters\` | 要桌宠形象就下 |
+| `live-console-<版本>-base.zip` | 程序本体，解压到英文短路径 | **必须** |
+| `dsh-pet-characters-<版本>.zip` | 解压到 `<运行目录>\_vendor\dsh-pet\`，得到 `characters\` | 要桌宠形象就下 |
 | `update-<版本>.zip` | 老用户增量升级，不动 `data/` | 老用户可选 |
 | `astrbot_plugin_douyin_live-<版本>.zip` | AstrBot 直播插件 | 用 AstrBot 就要 |
 
