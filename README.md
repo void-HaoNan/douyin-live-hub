@@ -5,6 +5,21 @@
 
 详细部署（依赖清单、端口、插件安装、验收项）见 [部署指南](docs/部署指南.md)。
 
+## 下载
+
+发布包在 [Releases](https://github.com/void-HaoNan/douyin-live-hub/releases)。
+
+GitHub 单个附件上限 2 GiB，所以主包拆成两个文件：
+
+| 文件 | 用途 | 必须？ |
+|---|---|---|
+| `大肥鱼直播控制台-<版本>-基础包.zip` | 程序本体，解压到英文短路径 | **必须** |
+| `桌宠角色包-<版本>.zip` | 解压到 `<运行目录>\_vendor\dsh-pet\`，得到 `characters\` | 要桌宠形象就下 |
+| `update-<版本>.zip` | 老用户增量升级，不动 `data/` | 老用户可选 |
+| `astrbot_plugin_douyin_live-<版本>.zip` | AstrBot 直播插件 | 用 AstrBot 就要 |
+
+> 桌宠角色包是 25,000 多个 webp 素材，约 1.4 GB；不解压也能启动桌宠，只是没有角色形象。
+
 ## 截图
 
 | 控制台 + 直播采集界面 | 对话与桌宠 |
