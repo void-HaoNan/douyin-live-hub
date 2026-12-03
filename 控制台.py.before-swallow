@@ -1,0 +1,4034 @@
+"""直播控制台：两栏布局（播放器 / 服务 + 桌宠 + 直播设置），开关状态读回真实值再显示。
+
+左栏播放器，右栏服务 + 桌宠设置 + 直播设置，底部一排操作按钮。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+from lib import apppaths
+from PySide6.QtCore import (
+    QEvent,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QGuiApplication,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+    QPixmap,
+)
+from PySide6.QtWidgets import (
+    QAbstractButton,
+    QApplication,
+    QComboBox,
+    QDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPushButton,
+    QSizePolicy,
+    QStyle,
+    QVBoxLayout,
+    QWidget,
+)
+
+# 可写目录：打包版是 exe 所在目录，data/ 落这里（绝不能写进 _internal）
+HERE = apppaths.app_dir()
+# 崩溃时把 Python 栈写到文件：Qt 层的访问冲突光看代码定不了位（2026-11-04 切播放方式崩溃）
+try:
+    from lib.crashlog import install as _install_crashlog
+    _install_crashlog("console", os.path.join(HERE, "data", "console_fault.log"))
+except ImportError:
+    pass  # 崩溃日志装不上就正常跑，别因为诊断工具起不来
+# 一律用 python.exe 起服务：pythonw 没有控制台，窗口里什么都看不到
+# 服务清单与小工具搬到 console_helpers.py（P7 第 2 步）；再导出，旧引用不用改
+import config
+import console_state as state
+from console_helpers import (  # noqa: F401
+    SERVICES,
+    STOP_PORTS,
+    _desktop_icon,
+    get_json,
+    launch_console,
+    launch_terminal_ps,
+    load_autostart,
+    load_desktop_enabled,
+    load_mic_enabled,
+    load_mic_reply_all,
+    load_reply_voice,
+    log_action,
+    missing_path,
+    post,
+    post_json,
+    save_mic_enabled,
+    save_reply_voice,
+    set_autostart,
+    set_mic_reply_all,
+)
+from lib import settings
+from logger import get_logger
+
+log = get_logger("console")  # 只打运行事实；界面上的动作另走 log_action
+ATALL_PAYLOAD = "__atall__"  # 勾选弹窗里「@全体成员」的占位值，不是程序路径
+CFG = config.load()
+QUEUE = CFG.get("hub_url", "http://127.0.0.1:8897")
+MEDIA = QUEUE  # 已并入中台，同一端口
+# 拆出去的 mixin 读 console_state 里这一份（P7 第 4 步）
+state.sync_runtime(queue=QUEUE, media=MEDIA)
+
+# 和 D:\QQBOT\启动\start.ps1 共用一份服务路径配置（存在就以它为准）
+
+
+
+
+# 运行态与小工具搬到 console_state.py（P7 第 1b 步）；再导出，旧引用不用改
+from console_state import (  # noqa: F401
+    LIVE_PLATFORM_LABELS,
+    LIVE_SETTING_KEYS,
+    LIVE_TOGGLE_LABELS,
+    PIN_FILE,
+    SCROLL_QSS,
+    THEME_COLORS,
+    _kill_tree,
+    _read_json,
+    _write_json,
+    kill_marker,
+    kill_port,
+    load_commentary,
+    load_pin_flag,
+    load_screen_vision,
+    load_theme,
+    load_window_pos,
+    port_open,
+    process_running,
+    save_pin_flag,
+    save_theme,
+    save_window_pos,
+    service_running,
+    wait_port_closed,
+)
+
+THEME = load_theme()
+state.sync_runtime(theme=THEME)
+# 主题值统一走 lib/theme.py（悬浮窗用的也是它），这里只留一个兜底
+try:
+    from lib.theme import accent as _theme_accent
+    ACCENT = _theme_accent() or str(THEME.get("accent") or THEME_COLORS["蓝"])
+except Exception:  # noqa: BLE001
+    ACCENT = str(THEME.get("accent") or THEME_COLORS["蓝"])
+BG_IMAGE = str(THEME.get("bg_image") or "")
+COVER_MODE = str(THEME.get("cover_mode") or "square")
+CARD_ALPHA = int(THEME.get("card_alpha") or 255)      # 白底透明度
+CHAT_FONT = float(THEME.get("chat_font") or 18)       # 记事本字号
+
+# 主题值同步一份到 console_state：拆出去的控件读的是那一份（P7）
+state.apply(accent=ACCENT, card_alpha=CARD_ALPHA, chat_font=CHAT_FONT,
+            cover_mode=COVER_MODE, bg_image=BG_IMAGE)
+
+STYLE_TEMPLATE = """
+QWidget { background: #f5f5f7; color: #1d1d1f; font-family: "Alibaba PuHuiTi", "Microsoft YaHei"; font-size: 12pt; }
+QLabel { background: transparent; }
+QFrame#card { background: #ffffff; border: 1px solid rgba(0,0,0,18); border-radius: 14px; }
+QFrame#card QWidget { background: transparent; }
+QWidget#column, QWidget#titleBar, QWidget#rootWindow { background: transparent; }
+QLabel#song { font-size: 16pt; font-weight: 400; }
+QLabel#muted { color: #6e6e73; font-size: 12pt; }
+QLabel#lyric { color: #0071e3; font-size: 12pt; }
+QLabel#section { color: #6e6e73; font-size: 12pt; font-weight: 400; }
+QPushButton#sectionBtn { color: #6e6e73; font-size: 10pt; font-weight: 400; text-align: left; padding: 2px 0px; }
+QLabel#name { font-size: 13.5pt; font-weight: 500; }
+QLabel#desc { color: #9a9aa0; font-size: 10pt; }
+QPushButton { background: transparent; border: none; color: #0071e3; font-size: 12pt; padding: 4px; }
+QPushButton:hover { color: #0056b3; }
+QSlider { min-height: 24px; }
+QSlider::groove:horizontal { height: 6px; background: #e5e5ea; border-radius: 2px; }
+QSlider::handle:horizontal { width: 16px; height: 16px; margin: -6px 0; border-radius: 8px; background: #0071e3; }
+QSlider::sub-page:horizontal { background: #0071e3; border-radius: 3px; }
+QSlider { background: transparent; }
+QToolButton#transport {
+    background: rgba(255, 255, 255, 228);
+    border: 1px solid rgba(0, 0, 0, 26);
+    border-radius: 10px;
+}
+QToolButton#transport:hover {
+    background: #ffffff;
+}
+QComboBox {
+    background: #ffffff;
+    border: 1px solid #d8d8de;
+    border-radius: 8px;
+    padding: 0 26px 0 10px;
+    font-size: 12pt;
+    color: #1d1d1f;
+    min-height: 28px;
+}
+QComboBox:hover {
+    border-color: #b9b9c0;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 22px;
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+}
+QComboBox::down-arrow {
+    image: url(__DOWN_ICON__);
+    width: 10px;
+    height: 10px;
+}
+QComboBox QAbstractItemView {
+    background: transparent;
+    border: none;
+    padding: 4px;
+    margin: 0px;
+    outline: none;
+    selection-background-color: #e8f5f2;
+    selection-color: #1d1d1f;
+    font-size: 12pt;
+}
+/* 容器自己透明，圆角白底由 _RoundedPopupBG 在 Paint 时手画 */
+QComboBoxPrivateContainer {
+    background: transparent;
+    border: none;
+    margin: 0px;
+}
+/* 下拉项很少，不需要滚动条；不隐藏的话右边会露出一条灰黑条 */
+QComboBox QAbstractItemView QScrollBar:vertical {
+    width: 0px;
+    background: transparent;
+    border: none;
+}
+/* 选项自己别再铺白色方块，否则圆角外面会露出方角 */
+QComboBox QAbstractItemView::item {
+    background: transparent;
+    color: #1d1d1f;
+    min-height: 26px;
+    padding: 2px 8px;
+}
+QComboBox QAbstractItemView::item:selected {
+    background: #e8f5f2;
+    color: #1d1d1f;
+}
+QPushButton#transport { background: rgba(255,255,255,228); border: 1px solid rgba(0,0,0,26); border-radius: 10px;
+                        color: #0071e3; font-size: 12pt; padding: 0px; }
+QPushButton#circle:hover { background: #f2f2f7; }
+QPushButton#pill { background: #f2f2f7; color: #1d1d1f; border-radius: 10px; font-size: 10pt; min-height: 22px; padding: 1px 8px; }
+QPushButton#pill:hover { background: #e8e8ed; }
+QPushButton#primary { background: #0071e3; color: #ffffff; border-radius: 14px; font-size: 12pt;
+                      font-weight: 400; min-height: 32px; padding: 0px 16px; }
+QPushButton#primary:pressed { background: #0056b3; }
+QPushButton#primary:hover { background: #0056b3; }
+QPushButton#ghost { color: #0071e3; font-size: 12pt; min-height: 26px; }
+QPushButton#pill { background: rgba(255,255,255,228); border: 1px solid rgba(0,0,0,26); border-radius: 13px;
+                   color: #1d1d1f; font-size: 12pt; min-height: 24px; padding: 0px 10px; }
+QPushButton#step { background: #ffffff; border: 1px solid #d8d8de; border-radius: 13px;
+                   color: #1d1d1f; font-size: 13pt; padding: 0px; min-height: 0px; }
+QPushButton#pill:hover { background: #f2f2f7; }
+QPushButton#pill:checked { background: #0071e3; color: #ffffff; border-color: #0071e3; }
+QCheckBox { font-size: 12pt; spacing: 8px; }
+QCheckBox::indicator { width: 36px; height: 20px; border-radius: 10px; background: #e5e5ea; }
+QCheckBox::indicator:checked { background: #0071e3; }
+/* 右键菜单：不写样式时窗口是半透明的，菜单会没底色、字和后面的内容糊在一起 */
+QMenu {
+    background: #ffffff;
+    border: 1px solid #e2e2e8;
+    border-radius: 8px;
+    padding: 6px;
+}
+QMenu::item {
+    padding: 6px 20px 6px 14px;
+    border-radius: 6px;
+    color: #1d1d1f;
+    font-size: 11pt;
+}
+QMenu::item:selected {
+    background: #e8f5f2;
+    color: #1d1d1f;
+}
+QMenu::separator {
+    height: 1px;
+    background: #ececf0;
+    margin: 4px 8px;
+}
+/* 悬停提示：不写样式时是系统默认观感，在半透明窗口上会显示成一块纯黑 */
+QToolTip {
+    background: #ffffff;
+    color: #1d1d1f;
+    border: 1px solid #e2e2e8;
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 11pt;
+}
+"""
+
+STYLE = STYLE_TEMPLATE.replace("#0071e3", ACCENT)
+STYLE = STYLE.replace(
+    "QFrame#card { background: #ffffff;",
+    f"QFrame#card {{ background: rgba(255,255,255,{CARD_ALPHA});")
+
+# 下拉箭头按包内路径解析：以前这里写死作者机器的 D:/PYMSS-RVC/...，
+# 换台机器箭头不显示、每轮还打一条「找不到文件」（2026-11-11 纯净部署实测）。
+try:
+    from lib import apppaths as _apppaths
+
+    _DOWN_ICON = (os.path.join(_apppaths.res_dir(), "assets", "icons", "down.svg")
+                  .replace("\\", "/"))
+except Exception:  # noqa: BLE001 - 解析不到就留空，Qt 用系统自带箭头
+    _DOWN_ICON = ""
+STYLE = STYLE.replace("__DOWN_ICON__", _DOWN_ICON)
+
+
+# 方法分组搬到 console_mixins.py（P7 第 4 步）；Console 继承它们
+# 两个平台各存一份：抖音按钻石计价，B站按电池计价，默认值也不一样
+# 两边共用一套直播设置：改任意一边，另一边的文件也跟着写同样值。
+# 文件还是按平台存两份，适配器和旧数据不用改；界面上只呈现一份。
+# 状态栏里用的中文名：开关一动就把「现在实际是什么状态」写到底部
+# 对话框搬到 console_dialogs.py（P7 第 3 步）；再导出，旧引用不用改
+from console_dialogs import (
+    SaveDialog,
+    ThemeDialog,
+)
+
+# 图标搬到 console_icons.py（P7 拆分第一步）；从这里再导出，旧引用不用改
+from console_icons import (  # noqa: F401
+    ICON_DIR,
+    bilibili_icon,
+    clothes_icon,
+    douyin_icon,
+    eye_icon,
+    pin_icon,
+    settings_icon,
+    svg_icon,
+)
+from console_layout import LayoutMixin
+from console_mixins import FloatMixin, PlatformMixin, PlaybackMixin, SettingsMixin
+
+# 控件搬到 console_widgets.py（P7 第 1c 步）；再导出，旧引用不用改
+from console_widgets import (  # noqa: F401
+    CoverBadge,
+    ElidedLabel,
+    NoWheelCombo,
+    ScrollingLabel,
+    ServiceRow,
+    Spinner,
+    TitleBar,
+    ToggleSwitch,
+    _PickRow,
+    _RoundedPopupBG,
+    _section_font,
+    install_rounded_popup,
+)
+
+
+def _app_icon(path: str):
+    """取程序自己的图标（exe / 快捷方式都行）；取不到返回 None，弹窗就不放图标。"""
+    try:
+        from PySide6.QtCore import QFileInfo
+        from PySide6.QtWidgets import QFileIconProvider
+
+        icon = QFileIconProvider().icon(QFileInfo(path))
+        return None if icon.isNull() else icon
+    except Exception:  # noqa: BLE001 - 取不到图标不影响开播
+        return None
+
+
+class Console(PlaybackMixin, FloatMixin, SettingsMixin, PlatformMixin, LayoutMixin, QWidget):
+    _bg_ready = Signal(object, object, object)  # (回调, 结果, 异常)
+    _cover_arrived = Signal()  # 封面在线程里取到，回主线程再往控件上贴
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("大肥鱼直播控制台")
+        # 是否跟着歌曲封面换主题色（主题设置里的开关，存在 theme.json）
+        self._follow_cover = bool(THEME.get("follow_cover"))
+        for icon in ("assets/icon.ico", "icon.ico"):
+            icon_path = os.path.join(apppaths.res_dir(), icon)
+            if os.path.isfile(icon_path):
+                from PySide6.QtGui import QIcon
+                self.setWindowIcon(QIcon(icon_path))
+                break
+        self.setAutoFillBackground(True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setObjectName("rootWindow")
+        self.setAttribute(Qt.WA_StyledBackground, False)
+        palette = self.palette()
+        palette.setColor(QPalette.Window, QColor("#f2f2f7"))
+        self.setPalette(palette)
+        self.setStyleSheet(STYLE + """
+QWidget#titleBar { background: transparent; }
+QLabel#windowTitle { color: #6e6e73; font-size: 14pt; }
+QLabel#titleMeta { color: #86868b; font-size: 11pt; background: transparent; }
+QPushButton#windowPin { background: #f0f0f3; border: none; border-radius: 12px; }
+QPushButton#windowPin:hover { background: #e5e5ea; }
+QPushButton#windowPin:pressed { background: #dedee4; }
+QPushButton#windowPin:checked { background: #e2f4f2; }
+QPushButton#livePlatformChip {
+    background: transparent;
+    border: none;
+    padding: 0 2px;
+    font-size: 12pt;
+    color: #1d1d1f;
+}
+QPushButton#livePlatformChip:hover {
+    color: #0071e3;
+}
+QPushButton#windowTheme { background: #f0f0f3; border: none; border-radius: 12px;
+                          color: #6e6e73; font-size: 12pt; }
+QPushButton#windowTheme:hover { background: #e5e5ea; color: #1d1d1f; }
+QPushButton#windowTheme:pressed { background: #dedee4; }
+QPushButton#windowClose { background: #f0f0f3; border: none; border-radius: 12px;
+                          color: #6e6e73; font-size: 13pt; }
+QPushButton#windowClose:hover { background: #ff5f57; color: #ffffff; }
+QPushButton#windowClose:pressed { background: #e0443e; color: #ffffff; }
+""")
+        try:
+            from PySide6.QtGui import QIcon
+            app_icon = QIcon(os.path.join(apppaths.res_dir(), "assets", "icon.png"))
+            if not app_icon.isNull():
+                from PySide6.QtWidgets import QApplication as _QApp
+                _QApp.setWindowIcon(app_icon)
+                self.setWindowIcon(app_icon)
+        except Exception:  # noqa: BLE001, S110
+            pass
+        self._bg_pixmap = QPixmap(BG_IMAGE) if BG_IMAGE and os.path.isfile(BG_IMAGE) else None
+        screen = QGuiApplication.primaryScreen().availableGeometry()
+        self.resize(int(screen.width() * 0.5), int(screen.height() * 0.5))
+        saved = load_window_pos()
+        if saved:
+            self.move(*self._clamp_pos(saved[0], saved[1]))
+        self._now = {"song": "", "artist": "", "paused": False, "playing": None, "offset": 0}
+        self._lyrics = []
+        self._lyric_song = ""
+        self._lyric_start = 0.0
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(8)
+        self.titlebar = TitleBar("大肥鱼直播控制台", self, self.open_theme_dialog,
+                                  self.open_settings_dialog, self.refresh_usage_now)
+        root.addWidget(self.titlebar)
+        # 首次启动自检横幅（有缺项才显示）
+        self._build_setup_banner(root)
+        # 恢复上次的置顶状态（置顶开关写 data/window_pin.json）
+        if load_pin_flag():
+            self.titlebar.pin_btn.setChecked(True)
+
+        # 两列用网格排，标题、卡片上下对齐，避免各排各的
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(8)
+
+        self._build_left_card(grid)
+
+        self._build_right_panel(grid)
+
+        root.addLayout(grid, 1)
+
+        self._build_chats(root)
+
+        self._build_footer(root)
+
+        self._finish_window()
+
+    def nativeEvent(self, event_type, message):
+        """收到「主题变了」广播就立刻换色（和悬浮窗同一刻，不等 1 秒轮询）。"""
+        try:
+            from lib import theme_bus
+
+            if theme_bus.is_theme_message(message):
+                self._watch_theme_file()
+                return True, 0
+        except Exception:  # noqa: BLE001, S110
+            pass
+        return super().nativeEvent(event_type, message)
+
+    def _keep_tray(self) -> None:
+        """托盘图标丢了就重新挂：资源管理器重启、开机时 shell 还没起好都会丢。"""
+        tray = getattr(self, "tray", None)
+        if tray is None:
+            return
+        try:
+            from PySide6.QtWidgets import QSystemTrayIcon
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                return
+            if not tray.isVisible():
+                tray.show()
+                log_action("托盘图标丢了，重新挂上", True)
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    # 服务
+    def _refresh_rows(self, states: dict) -> None:
+        for row in self.rows:
+            row.set_running(states.get(row.item["id"], False))
+
+
+    def start_live(self):
+        """启动服务：弹窗勾选要启动哪些（默认全选），后台按优先级启动并显示进度。"""
+        if getattr(self, "_starting", False):
+            # 连点两下会同时跑两轮，把服务起成两份（实测过）
+            self._set_status("正在启动服务…")
+            return
+        from console_helpers import missing_path, start_order
+
+        ordered = start_order()
+        chosen = self._pick_items("启动哪些服务", [(item["name"], item["id"]) for item in ordered])
+        if not chosen:
+            return
+        selected = [item for item in ordered
+                    if item["id"] in chosen and not service_running(item)]
+        # 2026-11-12 用户要求：没装的依赖不能把启动卡住。
+        # 以前所有选中的项都算进「等待就绪」，缺依赖的那几个永远起不来，
+        # 于是整个流程死等 180 秒，看着像卡死。现在先分流：
+        # 缺路径的直接跳过并在状态栏说清楚，只等真能起来的。
+        pending, skipped = [], []
+        for item in selected:
+            miss = missing_path(item)
+            if miss:
+                skipped.append((item["name"], miss))
+            else:
+                pending.append(item)
+        if skipped:
+            names = "、".join(name for name, _ in skipped)
+            self._set_status(f"{names} 未安装，已跳过（去「设置 → 依赖路径」可以补上）")
+            log_action("启动服务", True, f"跳过未安装：{names}")
+        if not pending:
+            if not skipped:
+                self._set_status("选中的服务都在运行")
+            return
+        self._starting = True
+        self._start_services(pending, self._clear_starting)
+
+    def _clear_starting(self, _states=None, _error=None) -> None:
+        self._starting = False
+
+    def _start_services(self, pending: list, on_done=None) -> None:
+        """后台按顺序启动一批服务，并在底部状态行显示「启动中 3/6：中台✓ 网易云…」。
+
+        以前只有一句「正在启动服务…」，用户不知道卡在哪、谁没起来（2026-11-10 反馈）。
+        """
+        if not pending:
+            self._set_status("服务都在运行")
+            return
+        info = {
+            "total": len(pending),
+            "names": [(item["id"], item["name"]) for item in pending],
+            "ready": set(),
+            "started": time.time(),
+        }
+        self._boot_progress = info
+        self._set_status("正在启动服务…")
+
+        def work():
+            for item in pending:
+                try:
+                    item["start"]()
+                except Exception:  # noqa: BLE001, S110
+                    pass
+                time.sleep(0.6)
+            # 2026-11-12：不再死等 180 秒。总上限 90 秒，并且连续 20 秒没有
+            # 新增就绪就提前收工——缺依赖/起不来的服务不该拖住整个启动。
+            deadline = time.time() + 90
+            last_ready, last_change = 0, time.time()
+            while time.time() < deadline:
+                states = self._collect_states()
+                info["ready"] = {item_id for item_id, _name in info["names"] if states.get(item_id)}
+                if len(info["ready"]) >= info["total"]:
+                    break
+                if len(info["ready"]) != last_ready:
+                    last_ready, last_change = len(info["ready"]), time.time()
+                elif time.time() - last_change > 20:
+                    break
+                time.sleep(1.5)
+            return self._collect_states()
+
+        def done(states, error):
+            self._refresh_rows(states or {})
+            elapsed = int(time.time() - info["started"])
+            ready = len(info.get("ready") or ())
+            if getattr(self, "_boot_progress", None) is info:
+                self._boot_progress = None
+            if ready >= info["total"]:
+                self._set_status(f"服务已就绪（{elapsed} 秒）")
+            else:
+                self._set_status(f"服务启动：{ready}/{info['total']} 就绪，其余没起来（看 data/runtime.log）")
+            log_action("启动服务", error is None, str(error or "")[:60])
+            if on_done is not None:
+                on_done(states, error)
+
+        self._run_bg(work, done)
+
+    def _render_boot_progress(self) -> None:
+        """状态行画启动进度（_tick 每秒调一次）。"""
+        info = getattr(self, "_boot_progress", None)
+        if not info:
+            return
+        names = info.get("names") or []
+        ready = info.get("ready") or set()
+        elapsed = int(time.time() - info.get("started", time.time()))
+        parts = [f"{name}{'✓' if item_id in ready else '…'}" for item_id, name in names]
+        self._set_status(f"启动中 {len(ready)}/{len(names)}（{elapsed} 秒）：" + " ".join(parts))
+
+    @staticmethod
+    def _open_program(path: str) -> None:
+        """打开一个程序：exe 用 Popen 带上自己的工作目录，快捷方式/批处理走 ShellExecute。
+
+        OBS 便携版从别的目录启动会弹「Failed to find locale/en-US.ini」——
+        它按工作目录找 locale；os.startfile 没法指定工作目录，所以 exe 走 Popen。
+        """
+        if path.lower().endswith(".exe"):
+            subprocess.Popen([path], cwd=os.path.dirname(path) or None)
+            return
+        os.startfile(path)
+
+    def _launch_targets(self, mode: str) -> list:
+        """按直播模式给开播要启动的程序：[(名字, 路径)]。
+
+        单平台只给对应平台 + OBS；双平台给抖音 + B站 + OBS。
+        """
+        targets = []
+        if mode in ("douyin", "both"):
+            path = str(settings.get("path.douyin_app") or "").strip()
+            if path:
+                targets.append(("抖音直播伴侣", path))
+        if mode in ("bilibili", "both"):
+            path = str(settings.get("path.bilibili_app") or "").strip()
+            if path:
+                targets.append(("哔哩哔哩直播姬", path))
+        obs = str(settings.get("path.obs_exe") or "").strip()
+        if obs:
+            targets.append(("OBS", obs))
+        return targets
+
+    def _pick_items(self, title: str, items: list) -> list:
+        """通用勾选弹窗：items 是 [(名字, 数据)]，返回选中的数据；取消返回空。"""
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.setFixedSize(560, 380)
+        dialog.setStyleSheet(
+            "QDialog#settingsShell{background:transparent;}"
+            "QLabel{color:#1d1d1f;font-size:12.5pt;background:transparent;}"
+            "QListWidget{background:#ffffff;border:1px solid #e0e0e6;border-radius:10px;padding:6px;}"
+            "QPushButton{background:#ffffff;border:1px solid #e0e0e6;border-radius:9px;padding:6px 16px;}")
+        box = QVBoxLayout(dialog)
+        box.setContentsMargins(16, 14, 16, 14)
+        box.setSpacing(10)
+        box.addWidget(QLabel(f"{title}（默认全选）："))
+        listing = QListWidget()
+        for name, payload in items:
+            item = QListWidgetItem(str(name))
+            item.setData(Qt.UserRole, payload)
+            if isinstance(payload, str) and os.path.isfile(payload):
+                icon = _app_icon(payload)
+                if icon is not None:
+                    item.setIcon(icon)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked)
+            listing.addItem(item)
+        box.addWidget(listing, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(dialog.reject)
+        ok = QPushButton("确定")
+        ok.clicked.connect(dialog.accept)
+        row.addWidget(cancel)
+        row.addWidget(ok)
+        box.addLayout(row)
+        if dialog.exec() != QDialog.Accepted:
+            return []
+        return [listing.item(i).data(Qt.UserRole) for i in range(listing.count())
+                if listing.item(i).checkState() == Qt.Checked]
+
+    def _pick_launch_targets(self, targets: list):
+        """开播前选要启动哪些程序（抖音/B站/OBS，带应用图标），外加「@全体成员」。
+
+        返回 (选中的 [(名字, 路径)], 是否 @全体)。@全体 只是个占位值，
+        不能当程序路径塞进 _open_program。
+        """
+        items = list(targets) + [("@全体成员", ATALL_PAYLOAD)]
+        chosen = self._pick_items("开播要启动哪些", items)
+        atall = ATALL_PAYLOAD in chosen
+        by_path = {str(path): name for name, path in targets}
+        picked = [(by_path.get(str(item), str(item)), item)
+                  for item in chosen
+                  if item != ATALL_PAYLOAD]
+        return picked, atall
+
+    def start_stream_now(self):
+        """启动直播：打开直播软件 → 按优先级补服务（带进度）→ 等 QQ 连上再发开播通知。
+
+        直播模式取 self._live_mode（属性，由 _refresh_live_mode 每 5 秒同步中台）；
+        不能写成 self._live_mode()——同名方法早被这个属性盖掉了，一点就 TypeError。
+
+        2026-11-10 改两处：
+        - 不再套一次 start_live()（会再弹一个「启动哪些服务」），直接按优先级补缺的服务；
+        - 开播通知不再「写完就算」：QQ 适配器要 60 秒左右才连上，插件只重试 3 次（9 秒）
+          就把这次通知当发过扔掉（14:02/14:04 两次 ApiNotAvailable 就是这么丢的）。
+          现在交给 _notify_on_stream_start，等 QQ 连上再写，结果写在状态行。
+        """
+        targets = self._launch_targets(self._live_mode)
+        if targets:
+            chosen, atall = self._pick_launch_targets(targets)
+            if not chosen and not atall:
+                return
+        else:
+            chosen, atall = [], True
+            self._set_status("还没配开播路径：只起服务 + 发开播通知")
+        started, failed = [], []
+        for name, path in chosen:
+            try:
+                self._open_program(path)
+                started.append(name)
+            except Exception:  # noqa: BLE001 - 单个失败不影响其它
+                failed.append(name)
+        if chosen:
+            message = f"已启动 {len(started)} 个程序"
+            if failed:
+                message += f"，失败：{'、'.join(failed)}"
+            self._set_status(message)
+        self.start_missing()
+        self._notify_on_stream_start(bool(atall))
+
+    def _notify_on_stream_start(self, atall: bool) -> None:
+        """写开播通知，并盯 live_notice_seen.json 确认插件真的发出去了。
+
+        为什么用文件闭环：插件只重试 3 次（每次 3 秒），而 QQ 适配器冷启动要 60 秒上下。
+        这里每 20 秒把通知的 at 刷新一次（最多 9 轮 ≈ 3 分钟），QQ 什么时候连上，
+        插件下一轮就会读到新 at 并发送；发送成功后插件写 seen.at，我们立刻收手，
+        不会重复发。整个过程不改插件任何东西。
+        """
+        text = str(settings.get("account.live_notice_text") or "").strip()
+        groups = str(settings.get("account.live_notice_group") or "").strip()
+        if not text or not groups:
+            self._notice_state = "开播通知：没填群号或内容，跳过"
+            self._set_status(self._notice_state)
+            return
+        data_dir = os.path.join(state.HERE, "data")
+
+        def work():
+            from lib import live_notice
+
+            return live_notice.deliver(
+                data_dir, text, groups, bool(atall),
+                on_state=lambda msg: setattr(self, "_notice_state", msg))
+
+        def done(result, error):
+            self._notice_state = str(error or result or "开播通知：未知结果")
+            self._set_status(self._notice_state)
+            log_action("开播通知", "已发出" in self._notice_state, self._notice_state)
+
+        self._run_bg(work, done)
+
+    def restart_service(self, item):
+        """单个服务：先把它（含子进程、旧标签）停干净，再拉一个新标签。"""
+        busy = getattr(self, "_restarting", set())
+        if item["id"] in busy:
+            return
+        busy.add(item["id"])
+        self._restarting = busy
+        self._set_status(f"正在重启 {item['name']}…")
+
+        def work():
+            try:
+                if item.get("port"):
+                    kill_port(item["port"])
+                if item.get("marker"):
+                    kill_marker(item["marker"], loose=bool(item.get("marker_loose")))
+                if item.get("port"):
+                    wait_port_closed(item["port"])
+                time.sleep(0.3)
+                item["start"]()
+                return self._collect_states()
+            finally:
+                busy.discard(item["id"])
+
+        def done(states, error):
+            if error is not None:
+                self._set_status(f"{item['name']} 重启失败：{error}")
+            else:
+                self._set_status(f"{item['name']} 已重启")
+            self._refresh_rows(states or {})
+
+        self._run_bg(work, done)
+
+    def restart_all(self):
+        """重启服务：弹窗勾选要重启哪些（默认全选），先停再按启动顺序拉起。"""
+        chosen = self._pick_items("重启哪些服务", [(item["name"], item["id"]) for item in SERVICES])
+        if not chosen:
+            return
+        self._set_status("正在重启服务…")
+
+        def work():
+            targets = [item for item in SERVICES if item["id"] in chosen]
+            for item in targets:
+                if item.get("port"):
+                    kill_port(item["port"])
+                if item.get("marker"):
+                    kill_marker(item["marker"], loose=bool(item.get("marker_loose")))
+            time.sleep(1.5)
+            for item in targets:
+                if item.get("keep") and service_running(item):
+                    continue
+                if service_running(item):
+                    continue
+                try:
+                    item["start"]()
+                except Exception:  # noqa: BLE001, S110
+                    pass
+            return self._collect_states()
+
+        def done(states, error):
+            self._refresh_rows(states or {})
+            self._set_status("全部服务已重启" if error is None else f"重启失败：{error}")
+
+        self._run_bg(work, done)
+
+    def start_missing(self):
+        """只启动没在跑的服务（启动时自动拉起用，不动已经在跑的）。
+
+        顺序走 console_helpers.start_order()：中台/网易云先起，语音/RVC 其次，
+        AstrBot/QQ 第三，桌宠、守护最后。守护最后是因为它一起来就会自己拉「缺的」
+        服务，先起它会和控制台各拉一份（2026-11-10 实测两份 RVC webui.py）。
+        """
+        from console_helpers import start_order
+
+        pending = [item for item in start_order() if not service_running(item)]
+        if not pending:
+            self._set_status("服务都在运行")
+            log.info("[启动] 服务都在跑，不用拉起")
+            return
+        log.info("[启动] 拉起 %d 个服务：%s", len(pending), [item["id"] for item in pending])
+        self._start_services(pending)
+
+    def stop_all(self):
+        self._set_status("正在关闭全部服务…")
+
+        def work():
+            # 先掐中台的守护循环和 watchdog：不然我们刚把中台停掉，它们几秒后又会拉起来，
+            # 用户看到的是「全部关闭」关不干净（2026-11-08 实测：中台 3 秒后自动复活、音乐跟着回来）。
+            log_action("全部关闭步骤", True, "开始停守护")
+            for marker in ("hub_supervisor.ps1", "watchdog.py"):
+                try:
+                    kill_marker(marker, names=("powershell.exe", "pwsh.exe",
+                                               "python.exe", "pythonw.exe"))
+                except Exception as error:  # noqa: BLE001 - 停不掉也要继续停其它
+                    log.warning("[服务] 停守护失败（%s）：%s", marker, error)
+            time.sleep(0.6)
+            for port in STOP_PORTS:
+                kill_port(port)
+            for item in SERVICES:
+                if item.get("keep"):
+                    continue  # 展示窗口不批量停，避免直播伴侣换窗口
+                if item.get("marker"):
+                    kill_marker(item["marker"], loose=bool(item.get("marker_loose")))
+            # 翻唱中间层的守护被停掉后，它拉起的 app.py 可能还占着 3333：补一刀
+            time.sleep(1.5)
+            try:
+                kill_port(3333)
+            except Exception as error:  # noqa: BLE001 - 补刀失败不影响其它
+                log.warning("[服务] 补停翻唱中间层失败：%s", error)
+            # 采集是独立进程，不在 SERVICES 里，单独走管家停（判断只有一份）
+            try:
+                import capture_supervisor
+
+                capture_supervisor.stop_all()
+            except Exception as error:  # noqa: BLE001 - 停采集失败不影响其它服务
+                log.warning("[服务] 停止采集失败：%s", error)
+            return self._collect_states()
+
+        def done(states, error):
+            self._refresh_rows(states or {})
+            self._set_status("已全部关闭" if error is None else f"关闭失败：{error}")
+            log_action("全部关闭服务", error is None, str(error or "")[:60])
+
+        self._run_bg(work, done)
+
+    # 音乐
+    def _poll_network(self):
+        while True:
+            # 一次拿全（state + now + player）：分开请求时正好卡在换歌那一瞬间，
+            # 界面会看到「一头旧一头新」，甚至歌名闪空（2026-11-08 验收发现）
+            snap = None
+            try:
+                snap = get_json(QUEUE + "/snapshot")
+            except Exception:  # noqa: BLE001 - 旧版中台没有这个接口，退回原来的请求
+                snap = None
+            if isinstance(snap, dict) and isinstance(snap.get("state"), dict):
+                state = snap["state"]
+                now_info = snap.get("now") or {}
+                player = snap.get("player") or {}
+            else:
+                state = get_json(QUEUE + "/state")
+                now_info = {}
+                player = {}
+            current = state.get("current") or {}
+            song = (current.get("song") or "").strip()
+            if not song and now_info.get("song") and player.get("playing"):
+                # 换歌空窗：播放器还在响，用同一个快照里的 now 顶上，歌名不闪空
+                song = str(now_info.get("song") or "").strip()
+                current = {"song": song, "song_id": now_info.get("id") or "",
+                           "source": now_info.get("source") or "",
+                           "artist": now_info.get("artist") or ""}
+            if song:
+                artist = str(current.get("artist") or "").strip()
+                if not artist:
+                    artist = "在线播放" if current.get("source") in ("ambient", "stream") else "本机播放"
+                self._now = {"song": song, "song_id": str(current.get("song_id") or ""),
+                             "artist": artist, "paused": bool(state.get("paused")),
+                             "playing": not state.get("paused"),
+                             "preparing": state.get("preparing") or {},
+                             "notice": state.get("notice") or {},
+                             "offset": float(current.get("lyric_start") or 0)}
+            else:
+                self._now = {"song": "", "song_id": "", "artist": "", "paused": False,
+                         "playing": False, "preparing": state.get("preparing") or {},
+                         "notice": state.get("notice") or {},
+                         "offset": 0.0}
+            # 进度、歌单、服务状态都在这条线程里取，界面线程只读缓存
+            try:
+                self._progress_cache = get_json(QUEUE + "/progress")
+            except Exception:  # noqa: BLE001, S110
+                pass
+            try:
+                if int(time.time()) % 2 == 0:
+                    self._ambient_cache = get_json(QUEUE + "/ambient")
+            except Exception:  # noqa: BLE001, S110
+                pass
+            try:
+                # 今日花费：平时 20 秒拉一次，界面线程只读缓存；点标题栏余额会置标记，下一拍立即拉
+                if self._usage_want_refresh or int(time.time()) % 20 == 0:
+                    self._usage_want_refresh = False
+                    self._usage_cache = get_json(QUEUE + "/usage/summary?range=today")
+            except Exception:  # noqa: BLE001, S110
+                pass
+            try:
+                # 服务灯 3 秒一刷：探活里有一个重接口（/health）和一次全进程遍历，
+                # 每秒查 10 个服务是控制台 CPU 的主要开销（2026-11-09 实测 13.4%）。
+                if time.time() - getattr(self, "_service_stamp", 0.0) >= 3:
+                    self._service_stamp = time.time()
+                    self._service_cache = [service_running(item) for item in SERVICES]
+            except Exception:  # noqa: BLE001, S110
+                pass
+            time.sleep(1)
+
+    def _transport_icon(self, standard):
+        """播放控制也走同一套图标，按状态在播放/暂停之间换。"""
+        mapping = {
+            QStyle.SP_MediaSkipBackward: "step-backward",
+            QStyle.SP_MediaSkipForward: "step-forward",
+            QStyle.SP_MediaPause: "pause-circle",
+            QStyle.SP_MediaPlay: "play-circle",
+        }
+        return svg_icon(mapping.get(standard, "play-circle"), ACCENT, 18)
+
+
+
+    def _check_version_stamp(self) -> None:
+        """W7：比对 version_stamp.json，包内文件被单独换过就提示（2026-11-11）。"""
+        try:
+            import hashlib
+            import json as _json
+
+            from lib import apppaths
+
+            root = apppaths.app_dir()
+            stamp_file = os.path.join(root, "version_stamp.json")
+            if not os.path.isfile(stamp_file):
+                return
+            with open(stamp_file, "r", encoding="utf-8-sig") as handle:
+                data = _json.load(handle)
+            bad = []
+            for rel, digest in (data.get("files") or {}).items():
+                path = os.path.join(root, rel)
+                if not os.path.isfile(path):
+                    bad.append(rel)
+                    continue
+                with open(path, "rb") as handle:
+                    if hashlib.sha1(handle.read()).hexdigest()[:12] != digest:
+                        bad.append(rel)
+            if bad:
+                self._set_status(f"包内文件与版本戳不一致（{len(bad)} 个），建议整包更新")
+                log.warning("[版本] 与版本戳不一致：%s", "、".join(bad[:5]))
+        except Exception as error:  # noqa: BLE001 - 自检失败不影响使用
+            log.warning("[版本] 版本戳自检失败：%s", error)
+
+    def _tick(self):
+        if not getattr(self, "_stamp_checked", False):
+            self._stamp_checked = True
+            self._check_version_stamp()
+        self._sync_spend_label()
+        self._render_boot_progress()
+        states = getattr(self, "_service_cache", None)
+        if states and len(states) == len(self.rows):
+            for row, running in zip(self.rows, states):
+                needs = missing_path(row.item)
+                if needs:
+                    row.set_blocked(f"未设置「{needs}」：去「设置 → 依赖路径」指一下")
+                    continue
+                row.button.setEnabled(True)
+                row.button.setText("重启")
+                row.set_running(running)
+        elif not getattr(self, "_service_cache", None):
+            for row in self.rows:
+                row.set_running(False)
+        self._ambient_ticks = getattr(self, "_ambient_ticks", 0) + 1
+        if self._ambient_ticks % 2 == 0:
+            try:
+                self._apply_ambient(getattr(self, "_ambient_cache", {}) or {})
+            except Exception:  # noqa: BLE001, S110
+                pass
+        data = self._now
+        # 中台提示（直链解析失败/跳过）：同一条只弹一次，别每次刷新都刷屏。
+        # 以前失败只写日志，面板一直显示「正在放」，用户以为没点上（2026-11-11）。
+        notice = data.get("notice") or {}
+        try:
+            notice_id = int(notice.get("id") or 0)
+        except (TypeError, ValueError):
+            notice_id = 0
+        if notice_id and notice_id != getattr(self, "_notice_id", 0):
+            self._notice_id = notice_id
+            notice_text = str(notice.get("text") or "").strip()
+            if notice_text:
+                self._set_status(notice_text)
+        song = data.get("song") or ""
+        preparing = str((data.get("preparing") or {}).get("song") or "").strip()
+        if preparing and getattr(self, "_pending", 0) == 0:
+            self._set_status(f"正在准备翻唱《{preparing}》…当前歌继续放")
+        playing = bool(data.get("playing")) and not data.get("paused")
+        if hasattr(self, "transport_buttons"):
+            icon = QStyle.SP_MediaPause if (song and playing) else QStyle.SP_MediaPlay
+            self.transport_buttons["play"].setIcon(self._transport_icon(icon))
+            self.transport_buttons["play"].setToolTip("暂停" if (song and playing) else "播放")
+        if song:
+            self.meta.setVisible(True)
+            self.song.setText(f"《{song}》")
+            state = "已暂停" if data.get("paused") else ("播放中" if data.get("playing") else "")
+            self.meta.setText(" · ".join(x for x in (data.get("artist"), state) if x))
+        else:
+            self.song.setText("没有在放歌")
+            # 不隐藏这一行：隐藏会让下面的歌词和按钮整体上移 28 像素。留空占位即可。
+            self.meta.setVisible(True)
+            self.meta.setText("")
+            self.lyric.setHtml('<p align="center" style="color:#b0b0b8;">点歌后这里显示歌词</p>')
+            self.lyric.setStyleSheet("color:#b0b0b8; font-size:12pt;")
+            self._lyrics = []
+            self.cover.setPixmap(QPixmap())
+            self.cover.setText("♪")
+            self.cover.setStyleSheet(
+                "background:#fafafa; border:1px dashed #d6d6dc; border-radius:10px;"
+                "color:#c7c7cc; font-size:26pt;")
+            self._cover_source = None
+        if song and song != self._lyric_song:
+            self._lyric_song = song
+            self._lyric_start = time.time()
+            self._lyrics = []
+            self.lyric.setHtml("")
+            self.lyric.setStyleSheet("")
+            # 换歌**不清**旧封面：新封面没到之前先留着上一张，否则切歌会闪成空白。
+            # 洛雪音乐也是封面/歌词和音频并行取，图片到达才替换（2026-11-10 用户反馈封面消失）。
+            self._cover_key = str(data.get("song_id") or song)
+            cached = (getattr(self, "_cover_cache", None) or {}).get(self._cover_key)
+            if cached is not None and not cached.isNull():
+                self._cover_source = cached
+                self._cover_image = None
+                self._apply_cover_now()
+            self._cover_try = time.time()
+            threading.Thread(target=self._fetch_art,
+                             args=(song, data.get("artist") or "", data.get("song_id") or "",
+                                   data.get("platform") or ""),
+                             daemon=True).start()
+        # 封面没取到就隔一会儿再试：歌曲刚起播时网易云经常还没返回封面，
+        # 以前只试一次，失败了就一直是那个音符占位图。
+        if song and getattr(self, "_cover_source", None) is None:
+            last = float(getattr(self, "_cover_try", 0) or 0)
+            if time.time() - last > 10:
+                self._cover_try = time.time()
+                threading.Thread(target=self._fetch_art,
+                                 args=(song, data.get("artist") or "", data.get("song_id") or "",
+                                   data.get("platform") or ""),
+                                 daemon=True).start()
+        try:
+            prog = getattr(self, "_progress_cache", {}) or {}
+            duration = float(prog.get("duration") or 0)
+            elapsed = float(prog.get("elapsed") or 0)
+            self._elapsed = elapsed
+            if song and duration > 1:
+                self.progress.setVisible(True)
+                self.progress.setValue(int(max(0.0, min(1.0, elapsed / duration)) * 1000))
+            else:
+                self.progress.setVisible(False)
+                self.progress.setValue(0)
+        except Exception:  # noqa: BLE001
+            self.progress.setVisible(False)
+        self._tick_lyric()
+
+    def _fetch_art(self, song, artist, song_id="", platform=""):
+        # query 必须在两种分支下都先算好：以前有 song_id 时它没被赋值，
+        # 「这首歌没歌词」那条会抛 NameError，整段函数中断，封面就永远停在占位图。
+        query = song
+        if not song_id and artist and artist not in ("本机播放", "在线播放"):
+            query = f"{song} {artist}".strip()
+        art = {}
+        for attempt in range(3):
+            try:
+                if platform and platform != "netease":
+                    # 音频从酷我/QQ/酷狗来的，封面歌词也从那边取（问中台转插件的统一接口）
+                    art = get_json(f"{MEDIA}/art?q=" + urllib.parse.quote(song)
+                                   + "&platform=" + urllib.parse.quote(platform)
+                                   + "&artist=" + urllib.parse.quote(artist or ""))
+                elif song_id:
+                    art = get_json(f"{MEDIA}/art?id={urllib.parse.quote(song_id)}")
+                else:
+                    art = get_json(f"{MEDIA}/art?q=" + urllib.parse.quote(query))
+            except Exception:  # noqa: BLE001
+                art = {}
+            if art and (art.get("cover") or art.get("lines")):
+                break
+            time.sleep(1.2)
+        lines = art.get("lines") or []
+        if not lines and query != song:
+            try:
+                art = get_json(f"{MEDIA}/art?q=" + urllib.parse.quote(song))
+            except Exception:  # noqa: BLE001
+                art = {}
+            lines = art.get("lines") or []
+        self._lyrics = lines
+        self._trans = art.get("trans") or []
+        self._lyric_start = time.time()
+        cover = art.get("cover") or ""
+        if cover and os.path.isfile(cover):
+            # QPixmap 只能在界面线程创建，线程里建会和界面同时绘制抢引擎，
+            # 表现就是选歌/换歌时随机访问冲突崩溃。线程里只读成 QImage（线程安全），
+            # 回主线程再由 _apply_cover_now 转 QPixmap。
+            image = QImage(cover)
+            if not image.isNull():
+                self._cover_image = image
+                self._cover_serial = getattr(self, "_cover_serial", 0) + 1
+                # 这个方法跑在取图线程里，直接 setPixmap 会静默失效（跨线程刷控件），
+                # 所以只准备数据，回主线程贴图。
+                self._cover_arrived.emit()
+
+
+
+    @staticmethod
+    def _line_of(item):
+        """歌词行有两种形状：{"text","time"} 或 ["text", start]；统一取出来。"""
+        if isinstance(item, dict):
+            return str(item.get("text") or ""), float(item.get("time") or item.get("start") or 0)
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            first, second = item[0], item[1]
+            # 两种顺序都见过：[文本, 时间] 和 [时间, 文本]；谁像数字谁就是时间，
+            # 之前只按前者解，把 205.0 这种时间戳当歌词显示了
+            try:
+                start = float(first)
+                return str(second or ""), start
+            except Exception:  # noqa: BLE001, S110
+                pass
+            try:
+                start = float(second)
+                return str(first or ""), start
+            except Exception:  # noqa: BLE001
+                return str(first or ""), 0.0
+        return "", 0.0
+
+
+
+
+    def eventFilter(self, obj, event):
+        """封面：左右拖 = 上一首/下一首，单击 = 播放/暂停，状态图标淡出。"""
+        if obj is getattr(self, "cover", None):
+            kind = event.type()
+            if kind == QEvent.Enter:
+                self._set_status("封面：左右拖动切歌，单击播放/暂停，双击开悬浮播放器")
+            elif kind == QEvent.Leave:
+                self._status_at = 0        # 让下一次轮询把状态栏刷回歌单信息
+            elif kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                self._cover_press = event.position().toPoint()
+            elif kind == QEvent.MouseButtonDblClick:
+                # 双击 = 开/关悬浮播放器。Qt 的双击序列是「按下、松开、双击」，
+                # 中间那次松开会被当成单击，所以单击暂停必须延后一点点再执行，
+                # 双击时把这一次撤掉，否则「双击开悬浮窗」会顺手把歌暂停了。
+                self._cover_press = None
+                timer = getattr(self, "_cover_click_timer", None)
+                if timer is not None:
+                    timer.stop()
+                self.toggle_player_float()
+                return True
+            elif kind == QEvent.MouseButtonRelease and self._cover_press is not None:
+                dx = event.position().toPoint().x() - self._cover_press.x()
+                self._cover_press = None
+                if abs(dx) >= 50:
+                    if dx < 0:
+                        self.next_song()
+                    else:
+                        self.prev_song()
+                    self._flash_cover_state("⏭" if dx < 0 else "⏮")
+                elif abs(dx) < 8:
+                    if getattr(self, "_cover_click_timer", None) is None:
+                        self._cover_click_timer = QTimer(self)
+                        self._cover_click_timer.setSingleShot(True)
+                        self._cover_click_timer.timeout.connect(self._cover_click_pause)
+                    self._cover_click_timer.start(min(400, QApplication.doubleClickInterval()))
+        return super().eventFilter(obj, event)
+
+
+
+
+
+
+
+
+
+
+
+
+    def _on_bg_ready(self, cb, result, error) -> None:
+        """后台结果回到主线程再执行回调；槽在本窗口对象上，Qt 会自动排队到 GUI 线程。"""
+        try:
+            cb(result, error)
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    def _run_bg(self, fn, on_done=None) -> None:
+        """把会等端口的操作扔到后台线程，界面立刻返回，绝不卡住。"""
+        self._pending = getattr(self, "_pending", 0) + 1
+        spinner = getattr(self, "spinner", None)
+        if spinner is not None:
+            spinner.start()
+
+        def finish(result, error):
+            self._pending = max(0, getattr(self, "_pending", 1) - 1)
+            if getattr(self, "_pending", 0) == 0 and spinner is not None:
+                spinner.stop()
+            if on_done is not None:
+                on_done(result, error)
+
+        def work():
+            result, error = None, None
+            try:
+                result = fn()
+            except Exception as exc:  # noqa: BLE001
+                error = exc
+            self._bg_ready.emit(finish, result, error)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # 麦克风
+
+
+
+
+    # 回复方式
+
+    # 对话记录
+
+
+
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        """判断进程还在不在。
+
+        不能用 os.kill(pid, 0)：Windows 上除了 CTRL_C/CTRL_BREAK 以外，
+        任何信号都会被当成 TerminateProcess，等于直接把悬浮窗杀了。
+        """
+        if pid <= 0:
+            return False
+        if os.name == "nt":
+            import ctypes
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+
+
+
+
+
+
+
+
+
+
+
+
+    def _restore_chat(self, channel: str) -> None:
+        """把某一栏从悬浮状态收回控制台（顺便记住它的位置和大小）。
+
+        窗口对象留着不销毁：再次「悬浮」直接 show，省掉重新读日志、建控件的几百毫秒。
+        """
+        self._save_chat_geo(channel, self._chat_windows.get(channel))
+        self.float_btns[channel].setText("悬浮")
+        self._remember_float(self._chat_float_key(channel), False)
+
+
+    # 付费
+
+    def _app_icon(self):
+        """用大肥鱼自己的图标：窗口、任务栏、托盘共用一张。"""
+        from PySide6.QtGui import QIcon
+        path = os.path.join(apppaths.res_dir(), "assets", "icon.png")
+        if os.path.isfile(path):
+            icon = QIcon(path)
+            log.info("窗口/托盘图标取自 %s，是否为空=%s", path, icon.isNull())
+            return icon
+        log.warning("没找到 icon.png，退回系统图标：%s", path)
+        return self.style().standardIcon(QStyle.SP_ComputerIcon)
+
+    # ---- 直播设置：按平台存取 ----
+
+
+
+
+
+
+
+
+    def _on_mic_reply_all(self, on: bool) -> None:
+        set_mic_reply_all(bool(on))
+        self._confirm_state("全部回复", load_mic_reply_all, bool(on))
+
+
+
+
+
+
+    def closeEvent(self, event):
+        """点右上角叉不退出，只收进托盘；退出要用托盘菜单。"""
+        event.ignore()
+        self.hide()
+
+    def _asr_service_choices(self) -> list:
+        """识别服务下拉：按当前（厂商, 模式）生成，未接入的标出来；
+        「自动」后面带上当前实际在用的服务（例如 · 当前 通用引擎）。"""
+        from lib import asr_matrix
+        from lib import settings as _st
+
+        vendor = str(_st.get("voice.asr_vendor") or "")
+        mode = str(_st.get("voice.asr_mode") or "stream")
+        current = ""
+        try:
+            import json as _json
+            import os as _os
+
+            path = _os.path.join(_os.environ.get("PYMSS_DATA_DIR")
+                                 or _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "data"),
+                                 "asr_last.json")
+            with open(path, encoding="utf-8") as _fh:
+                route = _json.load(_fh) or {}
+            if route.get("vendor") == vendor:
+                # 只取最后的引擎名：「实时语音识别 · 通用引擎」→「通用引擎」
+                current = asr_matrix.label(str(route.get("service") or "")).split(" · ")[-1]
+        except Exception:  # noqa: BLE001 - 拿不到就不显示当前
+            current = ""
+        auto_text = "自动（按优先级）" + (f" · 当前 {current}" if current else "")
+        items = [("auto", auto_text)]
+        for item in asr_matrix.services(vendor, mode):
+            items.append((item["key"], item["name"] + ("" if item["wired"] else "（未接入）")))
+        return items
+
+    def _desktop_service_choices(self) -> list:
+        """电脑声音的识别服务：固定流式，只列该厂商的流式服务。"""
+        from lib import asr_matrix
+        from lib import settings as _st
+
+        vendor = str(_st.get("desktop.asr_vendor") or "doubao")
+        items = [("auto", "自动（按优先级）")]
+        for item in asr_matrix.services(vendor, "stream"):
+            items.append((item["key"], item["name"] + ("" if item["wired"] else "（未接入）")))
+        return items
+
+    def _asr_route_note(self, which: str) -> str:
+        """运行状态里的识别说明：现在用什么、优先级是什么（统一这个格式）。"""
+        import json as _json
+        import os as _os
+
+        from lib import asr_matrix
+        from lib import settings as _st
+
+        def current_engine(vendor: str) -> str:
+            try:
+                path = _os.path.join(
+                    _os.environ.get("PYMSS_DATA_DIR")
+                    or _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "data"),
+                    "asr_last.json")
+                with open(path, encoding="utf-8") as handle:
+                    route = _json.load(handle) or {}
+                if route.get("vendor") == vendor and route.get("service"):
+                    return asr_matrix.label(str(route["service"])).split(" · ")[-1]
+            except Exception:  # noqa: BLE001, S110 - 没记录就不显示当前
+                pass
+            return ""
+
+        if which == "mic":
+            vendor = str(_st.get("voice.asr_vendor") or "")
+            if not vendor:
+                return "现在：跟随 AstrBot 提供商"
+            mode = str(_st.get("voice.asr_mode") or "stream")
+            service = str(_st.get("voice.asr_service") or "auto")
+            now = asr_matrix.summary(mode, vendor, service)
+            engine = current_engine(vendor)
+            if engine:
+                now += f" · 当前 {engine}"
+            chain = [asr_matrix.label(key).split(" · ")[-1]
+                     for key in asr_matrix.chain(vendor, mode, service)]
+            return f"现在：{now}\n优先级：{' → '.join(chain)}"
+
+        vendor = str(_st.get("desktop.asr_vendor") or "doubao")
+        if vendor == "xunfei":
+            return "现在：讯飞流式未接入（电脑声音请选豆包或腾讯）"
+        service = str(_st.get("desktop.asr_service") or "auto")
+        chain = [asr_matrix.label(key).split(" · ")[-1]
+                 for key in asr_matrix.chain(vendor, "stream", service)]
+        return (f"现在：{asr_matrix.vendor_label(vendor)} · 固定流式"
+                f"\n优先级：{' → '.join(chain)}")
+
+    def open_settings_dialog(self) -> None:
+        """右上角设置：开机自启、直播平台、房间号、屏幕识别。
+
+        版式跟主题设置一致：84 的标签列、30 的行高、12 的间距、20 的边距，
+        按钮白底描边，主按钮是主题色实底。
+        """
+        import time as _t
+
+        from PySide6.QtWidgets import (
+            QDialog,
+            QGridLayout,
+            QLineEdit,
+            QScrollArea,
+            QVBoxLayout,
+        )
+
+        _settings_t0 = _t.perf_counter()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("设置")
+        dialog.setObjectName("settingsShell")
+        dialog.setAttribute(Qt.WA_TranslucentBackground, True)
+        dialog.setAttribute(Qt.WA_StyledBackground, True)
+        # 无边框：省掉系统标题栏，右上角留一个 ×，空白处可拖动
+        dialog.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        # 圆角：不用透明背景（透明会把整窗底和卡片底一起吃掉，只剩壁纸）。
+        # 改成给窗口设圆角遮罩，白底照常画，四角裁圆。
+        def _paint_shell(_event):
+            """自绘圆角白底：遮罩会锯齿，透明 + 抗锯齿绘制才干净。"""
+            painter = QPainter(dialog)
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#ffffff"))
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(dialog.rect()), 16, 16)
+            painter.drawPath(path)
+
+        dialog.paintEvent = _paint_shell
+        _drag = {"pos": None}
+
+        def _press(event):
+            if event.button() == Qt.LeftButton:
+                _drag["pos"] = (event.globalPosition().toPoint()
+                                - dialog.frameGeometry().topLeft())
+
+        def _move(event):
+            if _drag["pos"] is not None and event.buttons() & Qt.LeftButton:
+                dialog.move(event.globalPosition().toPoint() - _drag["pos"])
+
+        def _release(_event):
+            _drag["pos"] = None
+
+        dialog.mousePressEvent = _press
+        dialog.mouseMoveEvent = _move
+        dialog.mouseReleaseEvent = _release
+        try:
+            screen_h = QGuiApplication.primaryScreen().availableGeometry().height()
+        except Exception:  # noqa: BLE001 - 拿不到屏幕尺寸就用固定高度
+            screen_h = 900
+        dialog.setFixedSize(820, min(940, max(560, int(screen_h * 0.90))))
+        # 居中到控制台窗口（2026-11-13）：默认位置由窗口管理器给，实测偏左。
+        try:
+            _geo = self.frameGeometry()
+            dialog.move(_geo.center() - dialog.rect().center())
+        except Exception:  # noqa: BLE001, S110
+            pass
+        # 不要写 QWidget{background:transparent}：那会把对话框本体和下拉弹层一起刷透明，
+        # 背景透出控制台。只让文字和容器透底，对话框、输入框、弹层都写死白底。
+        def _dialog_qss() -> str:
+            """对话框自己的样式表：换主题时要能重算一次（函数里读最新的 ACCENT）。"""
+            return (
+                "QDialog#settingsShell{background:transparent;}"
+                "QWidget#settingsBody{background:transparent;}"
+                "QLabel{font-size:12pt;color:#1d1d1f;background:transparent;}"
+                "QScrollArea{background:transparent;border:none;}"
+                "QScrollBar:vertical{background:transparent;width:8px;margin:2px;}"
+                "QScrollBar::handle:vertical{background:#d6d6dd;border-radius:4px;min-height:36px;}"
+                "QScrollBar::handle:vertical:hover{background:#bdbdc6;}"
+                "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
+                "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:transparent;}"
+                "QFrame#card{background:#ffffff;border:1px solid #e8e8ed;border-radius:14px;}"
+                "QLabel#cardTitle{font-size:11pt;color:#8e8e93;}"
+                "QLineEdit,QComboBox{background:#ffffff;border:1px solid #e0e0e6;border-radius:9px;"
+                "padding:0 10px;font-size:12pt;color:#1d1d1f;min-height:30px;}"
+                f"QLineEdit:focus,QComboBox:focus{{border-color:{ACCENT};}}"
+                "QLineEdit:disabled{color:#b9b9c0;background:#fafafc;}"
+                "QWidget#stepBox{background:transparent;}"
+                "QPushButton{background:#ffffff;border:1px solid #e0e0e6;border-radius:9px;"
+                "padding:4px 14px;font-size:12pt;color:#1d1d1f;}"
+                "QPushButton:hover{background:#f2f2f7;}"
+                f"QPushButton#primary{{background:{ACCENT};color:#ffffff;border:none;}}"
+                "QListWidget{background:#fafafc;border:1px dashed #d8d8de;border-radius:8px;"
+                "font-size:11pt;padding:2px 4px;}"
+                f"QPushButton#primary:hover{{background:{ACCENT};}}"
+            )
+
+        dialog.setStyleSheet(_dialog_qss())
+        # 记下来：主题变了（跟随封面/主题面板）要能重刷这个已经打开的对话框
+        self._settings_dialog = dialog
+        self._settings_qss = _dialog_qss
+
+        _marks = []
+
+        def _mark(name: str) -> None:
+            """分段打点：慢的时候要一眼看出慢在哪一段，不能只有一个总数。"""
+            _marks.append(f"{name} {_t.perf_counter() - _settings_t0:.3f}")
+
+        _mark("对话框")
+
+        outer = QVBoxLayout(dialog)
+        outer.setContentsMargins(16, 14, 16, 16)
+        # 无边框后没有标题栏：标题放左上角，右上角一个 ×
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(2, 0, 2, 0)
+        _title = QLabel("设置")
+        _title.setStyleSheet("QLabel{font-size:15pt;color:#1d1d1f;font-weight:600;}")
+        title_row.addWidget(_title)
+        title_row.addStretch(1)
+        from PySide6.QtGui import QIcon
+
+        _cross = QPixmap(26, 26)
+        _cross.fill(Qt.transparent)
+        _cp = QPainter(_cross)
+        _cp.setRenderHint(QPainter.Antialiasing, True)
+        _cp.setPen(QPen(QColor("#8e8e93"), 1.6))
+        _cp.drawLine(9, 9, 17, 17)
+        _cp.drawLine(17, 9, 9, 17)
+        _cp.end()
+        _close = QPushButton()
+        _close.setIcon(QIcon(_cross))
+        _close.setIconSize(QSize(20, 20))
+        _close.setFixedSize(26, 26)
+        _close.setStyleSheet(
+            "QPushButton{background:transparent;border:none;padding:0;}"
+            "QPushButton:hover{background:#f0f0f3;border-radius:13px;}")
+        _close.clicked.connect(dialog.reject)
+        title_row.addWidget(_close)
+        outer.addLayout(title_row)
+        outer.setSpacing(12)
+        body = QWidget()
+        body.setObjectName("settingsBody")
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(0, 0, 6, 0)
+        lay.setSpacing(12)
+        version_row = QHBoxLayout()
+        version_row.setContentsMargins(0, 0, 0, 0)
+        version_row.setSpacing(8)
+        try:
+            from lib import version as _version
+
+            # 绿色版没有 .git，读不到提交号就只显示版本号，别写「未知」占位
+            _commit = _version.commit()
+            version_label = QLabel(
+                f"版本 {_version.version()}（{_commit}）" if _commit else f"版本 {_version.version()}")
+            version_label.setStyleSheet("QLabel{font-size:10.5pt;color:#86868b;background:transparent;}")
+        except Exception:  # noqa: BLE001 - 显示版本失败不影响设置
+            version_label = QLabel("版本 未知")
+        version_row.addWidget(version_label)
+        version_row.addStretch(1)
+
+        update_state = {"latest": "", "ready": False, "guard": None}
+        update_button = QPushButton("检查更新")
+        update_button.setFixedHeight(28)
+        version_row.addWidget(update_button)
+
+        update_hint = QLabel("")
+        update_hint.setStyleSheet("QLabel{font-size:10.5pt;color:#86868b;background:transparent;}")
+        version_row.addWidget(update_hint)
+
+        def _update_done(text: str, ready: bool) -> None:
+            guard = update_state.get("guard")
+            if guard is not None:
+                try:
+                    guard.stop()
+                except Exception:  # noqa: BLE001, S110 - 定时器停了就算了
+                    pass
+                update_state["guard"] = None
+            update_hint.setText(text)
+            update_button.setText("立即更新" if ready else "检查更新")
+            update_button.setEnabled(True)
+            update_state["ready"] = ready
+            # 底栏标题栏都容易被别的内容覆盖，失败/超时直接弹框，别让用户以为没反应
+            try:
+                if "失败" in text or "超时" in text:
+                    QMessageBox.warning(self, "检查更新", text)
+                self.status.setText(text)
+            except Exception:  # noqa: BLE001, S110 - 弹框失败也要把日志写下去
+                pass
+            # 界面上的提示只在当前窗口有效，日志才是事后能查的那一份
+            log_action("检查更新", "失败" not in text and "超时" not in text, text)
+
+        def _guard_timeout(seconds: float) -> None:
+            """给联网操作兜个底：中台没响应时别让按钮永远灰着、提示停在「正在…」。"""
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda: _update_done(f"操作超时（{int(seconds)} 秒没响应）", False))
+            timer.start(int(seconds * 1000))
+            update_state["guard"] = timer
+
+        def _check_update() -> None:
+            update_button.setEnabled(False)
+            update_hint.setText("正在检查…")
+            _guard_timeout(25)
+
+            def work():
+                return post_json(QUEUE + "/app/version", {})
+
+            def done(result, error):
+                if error is not None or not isinstance(result, dict):
+                    _update_done("检查失败：连不上中台", False)
+                    return
+                info = result.get("update") or {}
+                if not info.get("ok"):
+                    _update_done("检查失败：" + str(info.get("error") or "未知原因")[:40], False)
+                    return
+                local = str(info.get("local") or "")
+                latest = str(info.get("latest") or "")
+                update_state["latest"] = latest
+                if latest and latest != local:
+                    _update_done(f"发现新版本 {latest}", True)
+                else:
+                    _update_done("已是最新版本", False)
+
+            self._run_bg(work, done)
+
+        def _apply_update() -> None:
+            update_button.setEnabled(False)
+            update_hint.setText("正在更新…")
+            _guard_timeout(60)
+
+            def work():
+                return post_json(QUEUE + "/app/update", {})
+
+            def done(result, error):
+                if error is not None or not isinstance(result, dict):
+                    _update_done("更新失败：连不上中台", False)
+                    return
+                if result.get("ok"):
+                    _update_done("已更新，重启控制台后生效", False)
+                else:
+                    _update_done("更新失败：" + str(result.get("error") or "")[:40], False)
+
+            self._run_bg(work, done)
+
+        def _on_update_click() -> None:
+            if update_state["ready"]:
+                _apply_update()
+            else:
+                _check_update()
+
+        update_button.clicked.connect(_on_update_click)
+
+
+        # 两列卡片：左边放满一列，右边接着放；每类一张卡片，标题是分类名
+        columns_row = QHBoxLayout()
+        columns_row.setContentsMargins(0, 0, 0, 0)
+        columns_row.setSpacing(12)
+        left_col = QVBoxLayout()
+        left_col.setContentsMargins(0, 0, 0, 0)
+        left_col.setSpacing(12)
+        right_col = QVBoxLayout()
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(12)
+        columns_row.addLayout(left_col, 1)
+        columns_row.addLayout(right_col, 1)
+        left_col.addStretch(1)
+        right_col.addStretch(1)
+        card = {"grid": None, "row": 0, "count": 0, "column": None,
+                "col_key": "left", "full_frames": []}
+        # 两列已放的行数：新卡片往更矮的那列放（2026-11-13）
+        # 以前是奇偶交替，分组一改就会出现「左边一长串、右边空着」。
+        col_rows = {"left": 0, "right": 0}
+
+        def add_section(title: str, full: bool = False, column: str = "") -> QFrame:
+            """开一张新卡片，放到当前更矮的那一列；返回卡片本身，方便往里插说明。"""
+            frame = QFrame()
+            frame.setObjectName("card")
+            # 高度只跟内容走：不设 Maximum 的话列里剩余高度会被卡片吃掉，
+            # 卡片内部就出现一大块空白（2026-11-08 用户截图）
+            frame.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+            box = QVBoxLayout(frame)
+            box.setContentsMargins(12, 10, 12, 10)
+            box.setSpacing(8)
+            head = QLabel(title)
+            head.setObjectName("cardTitle")
+            box.addWidget(head)
+            inner = QGridLayout()
+            inner.setContentsMargins(0, 0, 0, 0)
+            inner.setHorizontalSpacing(10)
+            inner.setVerticalSpacing(8)
+            # 标签列加宽到 182（2026-11-13）：150 放不下「切分 · 静音多久切一段」这类
+            # 长标签，文字会顶到右边的步进条上，看着像被盖住。
+            inner.setColumnMinimumWidth(0, 182)
+            inner.setColumnStretch(1, 1)
+            box.addLayout(inner)
+            if not full:
+                # 两列卡固定同宽：不固定时左列被步进条撑宽、右列被挤窄裁字
+                frame.setMinimumWidth(382)
+            if full:
+                card["full_frames"].append(frame)
+                lay.addWidget(frame)
+                target = card["column"]
+            else:
+                if column == "left":
+                    target = left_col
+                elif column == "right":
+                    target = right_col
+                else:
+                    target = left_col if col_rows["left"] <= col_rows["right"] else right_col
+                target.insertWidget(target.count() - 1, frame)
+            card.update({"grid": inner, "row": 0, "count": card["count"] + 1,
+                         "column": target,
+                         "col_key": "left" if target is left_col else "right"})
+            return frame
+
+        def add_row(title: str, widget):
+            if card["grid"] is None:
+                add_section("设置")
+            label = QLabel(title if title.endswith(("：", ":")) else title + "：")
+            label.setFixedWidth(182)
+            # 行高比输入框高 2px：齐平的话输入框下边框会被卡片/行边裁掉
+            label.setFixedHeight(32)
+            # 标签左对齐（审美规范 H1：文字左边缘统一），右对齐会把长标签裁掉
+            # 2026-11-12 用户要求：标签贴左上，控件也顶对齐，
+            # 这样长标签换行时开关不会被拉到行中间
+            label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+            card["grid"].addWidget(label, card["row"], 0, Qt.AlignTop)
+            # 开关这类比行高矮的控件在值区里居中（横竖都居中），不然会贴在左边
+            try:
+                widget.sizeHint().height() < 34  # noqa: B015
+            except Exception:  # noqa: BLE001, S110
+                pass
+            # 开关/输入框都直接放进值区列：不加容器、不传 alignment，
+            # 列宽保持满（一旦传 alignment 或套容器，整列会被压窄、路径显示不全）
+            # 只给垂直对齐：横向仍占满整列，路径不会显示不全
+            card["grid"].addWidget(widget, card["row"], 1, Qt.AlignLeft | Qt.AlignTop)
+            card["row"] += 1
+            col_rows[card["col_key"]] = col_rows.get(card["col_key"], 0) + 1
+            return label, widget
+
+        def _note_height(text: str) -> int:
+            """按字数估说明行高：QGridLayout 不会给换行 QLabel 算 heightForWidth，
+            不显式给高度就会被下一行挤住、末行被裁（2026-11-11 截图）。"""
+            per_line = 26          # 10.5pt、卡片内宽约 330px，一行大约 26 个汉字
+            lines = max(1, (len(str(text or "")) + per_line - 1) // per_line)
+            return lines * 20 + 8
+
+        def add_note(text: str) -> QLabel:
+            """整行宽的灰色说明：档位解释、以及「细项收去哪了」这类话放这里。
+
+            返回这个 QLabel：调用方要换文字时直接改它（别把 QLabel 当参数传回来，
+            否则会被当成 parent，加进去的是空标签）。
+            """
+            if card["grid"] is None:
+                add_section("设置")
+            note = QLabel(text)
+            note.setWordWrap(True)
+            note.setObjectName("settingNote")
+            note.setStyleSheet(
+                "QLabel#settingNote{font-size:10.5pt;color:#86868b;background:transparent;"
+                "padding:0 0 6px 0;}")
+            note.setMinimumHeight(_note_height(text) + 6)
+            note.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+            card["grid"].addWidget(note, card["row"], 0, 1, 2)
+            card["row"] += 1
+            return note
+
+        self.autostart_toggle = ToggleSwitch(load_autostart(),
+                                             on_change=lambda on: set_autostart(bool(on)))
+
+        mode = NoWheelCombo()
+        mode.setFixedHeight(30)
+        mode.addItem("只播抖音", "douyin")
+        mode.addItem("只播 B 站", "bilibili")
+        mode.addItem("双平台同时", "both")
+
+        douyin_room = QLineEdit()
+        douyin_room.setFixedHeight(30)
+        douyin_room.setPlaceholderText("抖音房间号")
+        bili_room = QLineEdit()
+        bili_room.setFixedHeight(30)
+        bili_room.setPlaceholderText("B站房间号")
+
+        # 打开时的直播源快照：保存时只跟它比，变了才发切换请求（不变就不重启采集）
+        origin = {"mode": "", "douyin_room": "", "bilibili_room": ""}
+        # 这两个下拉的弹层也必须是白底：不装这个 filter，容器透明就会透出后面的对话框
+        for combo in (mode,):
+            install_rounded_popup(combo)
+
+        def sync_fields(*_args) -> None:
+            current = str(mode.currentData() or "douyin")
+            douyin_room.setEnabled(current in ("douyin", "both"))
+            bili_room.setEnabled(current in ("bilibili", "both"))
+
+        mode.currentIndexChanged.connect(sync_fields)
+        sync_fields()
+        _mark("网络")
+
+        # ---- 按设置注册表生成的项 ----
+        # 只放「已经有消费方」的键：没接通的开关点了没反应，就是假开关，宁可先不露出来。
+        # 以后接通一个，把它加进 WIRED 一行即可，控件按 SCHEMA 里的类型自动生成。
+        # 值和别的项一样按「保存」才落盘，点取消不会偷偷改。
+        # 顺序决定卡片顺序：同类放一起（弹幕与互动 → 记账 → 语音直连 → 麦克风回复）
+        # 界面上只留「真的需要人来调」的项（2026-11-11 用户要求重新评估）：
+        # 模型、密钥、设备这些配一次就不动的，收进下面的「高级配置」折叠卡；
+        # 具体在跑什么模型，用只读的「模型总览」展示，不摆一堆输入框让人猜。
+        # 2026-11-12 重排：这页只留「真的需要人调」的项。
+        # 「今日预算」「余额预警」删掉——余额低于 10 元自动标红（console_mixins.LOW_BALANCE）；
+        # 回复节奏瘦成两项，其余节奏参数不再上界面（SCHEMA 保留键与已存值，不影响正在用的配置）。
+        # 同一个分组的键必须连在一起：卡片是「遇到新分组才建卡」，
+        # 隔开了再回来会把行加到上一张卡里去（2026-11-10 踩过空卡）
+        WIRED = (
+            # 桌宠回复高级设置
+            "chat.min_gap", "danmaku.reply_per_minute",
+            "voice.gain",          # 2026-11-12 从「模型 API 设置」挪进来
+            # 布尔项统一落到「开关」卡
+            "danmaku.song_direct",
+            # 2026-11-13：点歌费用以前没有界面入口，补进「互动与经济」
+            "song.cost",
+            # 上下文：条数 + 小结间隔
+            "voice.direct_context", "live.context_minutes",
+            # 2026-11-13：上下文窗口与长度（新增设置必须加进 WIRED，否则界面不显示）
+            "live.danmaku_count", "live.danmaku_chars", "live.screen_chars",
+            "live.total_chars",
+            # 麦克风设置：采集断句 4 项 + 回复节奏 5 项（以前 9 项里 4 项完全没暴露）
+            # 2026-11-14：识别三层下拉交给 SCHEMA 的 group 自动分卡
+            "voice.asr_mode", "voice.asr_vendor", "voice.asr_service",
+            "desktop.asr_vendor", "desktop.asr_service",
+            "voice.mic_silence", "voice.mic_merge",
+            "voice.mic_vad_threshold", "voice.mic_vad_min_speech",
+            "mic.burst_silence", "mic.max_span", "mic.reply_cap",
+            "mic.reply_cooldown", "mic.reply_per_minute",
+            # 其他：从来没进过设置页的，先收进来，后面再整理。
+            # 路径项 2026-11-12 又撤掉了：设置页本来就有「依赖路径」卡带选择按钮，
+            # 这里再放一份纯文本是同一样东西两处可改，用户指出的重复。
+            # 音频设备：麦克风与电脑声音放一起（用户要求单开一页）
+            "mic.device", "desktop.app",
+            "desktop.stt_vad_silence", "desktop.stt_max_speak", "desktop.stt_end_window",
+            
+            # 2026-11-14：抖音直播 cookie（采集拿登录态用，礼物消息只有登录才推）
+            "capture.douyin_cookie",
+            "start.auto_services", "start.show_windows")
+
+        # 2026-11-14 用户反馈「分类完全混乱」：根因是 WIRED 里同一张卡的键被别的卡隔开，
+        # 渲染时「分组变了就开新卡」，同名卡被切成两张、后面的行还落进前一张卡。
+        # 这里按卡片顺序稳定排序一次，保证一张卡的行连续。
+        _card_rank = {"麦克风（说话与识别）": 0, "电脑声音": 1, "给模型看什么": 2,
+                      "直播与互动": 3, "回复与模型": 4, "声音输出": 5,
+                      "直播与开播": 6, "系统": 7}
+        _wired_pos = {key: index for index, key in enumerate(WIRED)}
+        WIRED = tuple(sorted(
+            WIRED,
+            key=lambda key: (_card_rank.get(
+                (settings.SCHEMA.get(key) or {}).get("group") or "", 9), _wired_pos[key])))
+        # 卡片放哪一列：按「行数」配平，两列底部才齐（审美规范 · 验收清单第 4 条）
+        # 固定卡片仍显式指定列；按 settings 分组动态生成的卡片不查表，交给配平器。
+
+        # 模型下拉的选项在启动时填一次（见 _prime_model_choices），这里不再每次打开都重读
+        pending = {}
+        # 下拉框按 key 记一份：保存时再读一次真实选中值，防止信号没接上/被程序改过漏写
+        combo_inputs = {}
+
+        def _secret_edit(text: str) -> QLineEdit:
+            """密钥框：默认打码，右边小眼睛点一下看明文、再点回打码（和 AstrBot 一样）。
+
+            以前密钥框只能一直是圆点，改错一位得整段重填；现在能看一眼再改。
+            图标用 console_icons 同一套 SVG，颜色跟其它图标一致。
+            """
+            field = QLineEdit(text)
+            field.setEchoMode(QLineEdit.Password)
+            action = field.addAction(eye_icon(open_eye=False), QLineEdit.TrailingPosition)
+            action.setToolTip("显示密钥")
+
+            def toggle() -> None:
+                to_plain = field.echoMode() == QLineEdit.Password
+                field.setEchoMode(QLineEdit.Normal if to_plain else QLineEdit.Password)
+                action.setIcon(eye_icon(open_eye=to_plain))
+                action.setToolTip("隐藏密钥" if to_plain else "显示密钥")
+
+            action.triggered.connect(toggle)
+            return field
+
+        def _stepper(key: str, spec: dict) -> QWidget:
+            """数值项：− 值 + 的步进条，和面板「点歌费用」同一套样子。
+
+            不用 QSpinBox：这套对话框的样式表一碰边框和圆角，Qt 就把上下箭头画成两个空方块。
+            """
+            is_int = spec["type"] is int
+            step = 1 if is_int else 0.5
+            low = spec.get("min", 1 if is_int else 0.5)
+            high = spec.get("max", 600)
+            unit = spec.get("unit") or ""
+            state = {"value": float(settings.get(key))}
+            box = QWidget()
+            box.setObjectName("stepBox")
+            box.setFixedHeight(30)
+            line = QHBoxLayout(box)
+            line.setContentsMargins(0, 0, 0, 0)
+            line.setSpacing(6)
+            line.addStretch(1)
+            button_style = ("QPushButton{background:#ffffff;border:1px solid #d8d8de;border-radius:13px;"
+                            "font-size:12pt;color:#1d1d1f;padding:0;}"
+                            "QPushButton:hover{background:#f2f2f7;}")
+            minus = QPushButton("−")
+            minus.setFixedSize(24, 24)
+            minus.setStyleSheet(button_style)
+            plus = QPushButton("+")
+            plus.setFixedSize(24, 24)
+            plus.setStyleSheet(button_style)
+            value_label = QLabel()
+            value_label.setFixedSize(92, 24)
+            value_label.setAlignment(Qt.AlignCenter)
+            value_label.setStyleSheet("QLabel{background:#ffffff;border:1px solid #d8d8de;"
+                                      "border-radius:13px;font-size:12pt;color:#1d1d1f;}")
+
+            def render() -> None:
+                if low == 0 and not state["value"]:
+                    # 0 就是关闭；直接写「关」比「0.0 元（关）」短，塞得进圆角框
+                    value_label.setText("关")
+                    return
+                shown = str(int(state["value"])) if is_int else "{:.1f}".format(state["value"])
+                value_label.setText(shown + (f" {unit}" if unit else ""))
+
+            def bump(delta: int) -> None:
+                value = round(state["value"] + delta * step, 1)
+                state["value"] = float(min(max(value, low), high))
+                render()
+                pending[key] = int(state["value"]) if is_int else state["value"]
+
+            minus.clicked.connect(lambda _=False: bump(-1))
+            plus.clicked.connect(lambda _=False: bump(1))
+            render()
+            box.setToolTip("按 −/+ 调整；0 表示关闭" if low == 0 else "按 −/+ 调整")
+            line.addWidget(minus)
+            line.addWidget(value_label)
+            line.addWidget(plus)
+            return box
+
+        # 状态信息：直播模式 + 两个房间号 + 采集状态 合成一张卡
+        # （2026-11-12 用户要求：原来四个块各占一行，信息量小但占地方）
+        add_section("状态信息", column="left")
+        add_row("直播模式", mode)
+        add_row("抖音房间号", douyin_room)
+        add_row("B站房间号", bili_room)
+
+        # ---- 采集状态与重连：新装用户最容易卡在「房间号填了，采集没起来」 ----
+        # 以前设置页填完房间号就没有下文了，采集是否连上只能翻日志（2026-11-11 实装反馈）。
+        capture_label = QLabel("读取中…")
+        capture_label.setWordWrap(True)
+        capture_label.setStyleSheet(
+            "QLabel{font-size:10.5pt;color:#86868b;background:transparent;}")
+        add_row("采集状态", capture_label)
+        # 2026-11-12 用户要求：「采集连接」不再让用户点，改成后台自动重连；
+        # 未连上/断开时弹窗提醒。按钮删掉，逻辑留在 _reconnect_capture 里给弹窗用。
+
+        def _capture_summary(info: dict, health: dict) -> str:
+            alive = bool((info or {}).get("douyin_on"))
+            room = str((info or {}).get("douyin_room") or "").strip() or "未填"
+            age = (health or {}).get("last_event")
+            tail = ""
+            if isinstance(age, (int, float)) and age >= 0:
+                tail = f"，最近一条事件 {age:.0f} 秒前"
+            return (f"运行中（房间 {room}）{tail}" if alive
+                    else f"没在跑（房间 {room}）")
+
+        _capture_state = {"alive": None, "retry_at": 0.0, "warned_at": 0.0}
+
+        def _refresh_capture() -> None:
+            def call():
+                return {"live": get_json(QUEUE + "/live/source"),
+                        "health": get_json(QUEUE + "/health")}
+
+            def done(result, error):
+                if error is not None or not result:
+                    capture_label.setText("读不到采集状态（中台没响应）")
+                    return
+                live = result.get("live") or {}
+                alive = bool(live.get("douyin_on"))
+                text = _capture_summary(live, result.get("health") or {})
+                capture_label.setText(text)
+                # 换行标签在 QGridLayout 里不会自己算 heightForWidth，
+                # 不给高度就会被卡片底边裁掉（2026-11-12 截图发现「采集状态」被切）
+                capture_label.setMinimumHeight(_note_height(text) + 8)
+                before = _capture_state["alive"]
+                _capture_state["alive"] = alive
+                if alive:
+                    _capture_state["retry_at"] = 0.0
+                    return
+                # 没连上：后台自动重连（房间号填了才有意义），失败不刷屏
+                room = str(live.get("douyin_room") or douyin_room.text()).strip()
+                now = time.time()
+                if room and now >= _capture_state["retry_at"]:
+                    _capture_state["retry_at"] = now + 30
+                    _reconnect_capture()
+                # 断开（上一次还活着，这次没了）弹一次窗；同一次断开只提醒一次
+                if before is True and now >= _capture_state["warned_at"] + 300:
+                    _capture_state["warned_at"] = now
+                    _warn_capture_lost()
+
+            self._run_bg(call, done)
+
+        def _warn_capture_lost() -> None:
+            """采集断了：弹窗提醒，并且给一个当场重连的入口。"""
+            from PySide6.QtWidgets import QMessageBox
+
+            box = QMessageBox(dialog)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("采集断开了")
+            box.setText("直播采集已经断开，弹幕和进场事件现在收不到。")
+            box.setInformativeText("点「重新连接」立刻重试；不点的话后台也会每 30 秒自动重连一次。")
+            retry = box.addButton("重新连接", QMessageBox.AcceptRole)
+            box.addButton("知道了", QMessageBox.RejectRole)
+            box.exec()
+            if box.clickedButton() is retry:
+                _reconnect_capture()
+
+        def _reconnect_capture() -> None:
+            payload = {"mode": str(mode.currentData() or "douyin"),
+                       "douyin_room": douyin_room.text().strip(),
+                       "bilibili_room": bili_room.text().strip()}
+            capture_label.setText("正在重连采集…")
+
+            def call():
+                post_json(QUEUE + "/live/source", payload)
+                time.sleep(3)
+                return {"live": get_json(QUEUE + "/live/source"),
+                        "health": get_json(QUEUE + "/health")}
+
+            def done(result, error):
+                if error is not None or not result:
+                    capture_label.setText("重连失败：中台没响应")
+                    return
+                live = result.get("live") or {}
+                _capture_state["alive"] = bool(live.get("douyin_on"))
+                capture_label.setText(
+                    "重连完成，" + _capture_summary(live, result.get("health") or {}))
+
+            self._run_bg(call, done)
+
+        _refresh_capture()
+        # 设置页开着的时候每 15 秒看一眼采集，断了就自动重连＋提醒
+        _capture_timer = QTimer(dialog)
+        _capture_timer.setInterval(15000)
+        _capture_timer.timeout.connect(_refresh_capture)
+        _capture_timer.start()
+        dialog.finished.connect(lambda _r: _capture_timer.stop())
+
+        # 屏幕识别：开关 + 选屏 + 采样间隔收进同一张卡。
+        # 2026-11-12 用户要求：开关和选屏都搬到面板了（面板的「识别屏幕」取代旧开关，
+        # 和游戏模式一样：选了屏就是开，选「不看屏幕」就是关）。这一卡只留节奏参数。
+        add_section("屏幕与识别", column="left")
+        for _key in ("screen.interval", "screen.commentary_interval"):
+            _spec = settings.SCHEMA[_key]
+            add_row(str(_spec.get("label") or _key), _stepper(_key, _spec))
+
+        switch_rows = []
+        _last_group = None
+        _seen_groups = set()
+
+        def _device_combo(key: str):
+            """设备下拉：列出本机真实存在的音频设备，选哪个就用哪个。
+
+            麦克风用 sounddevice 枚举（mic_listen 就是用它开流，名字对得上）；
+            电脑声音用 soundcard 枚举扬声器（desktop_listen 用它抓回环）。
+            两套 API 的设备名不一样，不能混着填，否则选了也不生效。
+            """
+            combo = NoWheelCombo()
+            combo.setFixedHeight(30)
+            combo.addItem("系统默认", "")
+            try:
+                seen = set()
+                if key == "mic.device":
+                    import sounddevice as sd
+
+                    for dev in sd.query_devices():
+                        if int(dev.get("max_input_channels") or 0) <= 0:
+                            continue
+                        name = str(dev.get("name") or "").strip()
+                        # 同一支麦克风在 MME/WASAPI/DirectSound 下各报一次，去重
+                        if not name or name in seen:
+                            continue
+                        seen.add(name)
+                        combo.addItem(name, name)
+                else:
+                    import soundcard as sc
+
+                    for spk in sc.all_speakers():
+                        name = str(spk.name or "").strip()
+                        if not name or name in seen:
+                            continue
+                        seen.add(name)
+                        combo.addItem(name, name)
+            except Exception as error:  # noqa: BLE001 - 枚举失败要能看见，不能静默空列表
+                log.warning("[设置] 枚举音频设备失败（%s）：%s", key, error)
+            current = str(settings.get(key) or "")
+            index = combo.findData(current)
+            if index < 0 and current:
+                # 存的设备现在不在了：照样显示出来，让用户知道它没接
+                combo.addItem(current + "（未连接）", current)
+                index = combo.count() - 1
+            combo.setCurrentIndex(max(index, 0))
+            install_rounded_popup(combo)
+            combo.currentIndexChanged.connect(
+                lambda _i, k=key, c=combo: pending.__setitem__(k, str(c.currentData() or "")))
+            return combo
+
+        def _app_combo():
+            """电脑声音应用下拉：列出**正在出声**的程序 + 「全部声音」。
+
+            为什么用音频会话枚举而不是进程列表：Edge 的窗口进程和出声进程不是同一个 PID，
+            只有会话枚举才拿得到真正在放声音的那个（2026-11-12 实测 39180 vs 32012）。
+            存的是进程名（不含 .exe），程序重启 PID 变了也能对上。
+            """
+            combo = NoWheelCombo()
+            combo.setFixedHeight(30)
+            app_paths: dict[str, str] = {}
+            combo.addItem("全部电脑声音", "")
+            try:
+                from lib import ploopback
+                for one in ploopback.list_apps():
+                    # 显示「应用名（进程名）」：用户认得出 Microsoft Edge，认不出 msedge
+                    label = str(one.get("label") or one["name"])
+                    if one.get("audible"):
+                        label += " · 正在出声"
+                    combo.addItem(label, one["name"])
+                    app_paths[one["name"]] = str(one.get("exe") or "")
+            except Exception as error:  # noqa: BLE001 - 列不出来要能看见，不能静默空列表
+                log.warning("[设置] 列音频会话失败：%s", error)
+            current = str(settings.get("desktop.app") or "")
+            index = combo.findData(current)
+            if index < 0 and current:
+                combo.addItem(current + "（当前未在出声）", current)
+                index = combo.count() - 1
+            combo.setCurrentIndex(max(index, 0))
+            combo.setToolTip(str(combo.currentText()))
+            install_rounded_popup(combo)
+            def _picked(_index, c=combo) -> None:
+                name = str(c.currentData() or "")
+                pending["desktop.app"] = name
+                # 路径跟着一起存：下次按路径精确匹配，同名程序也不会认错
+                pending["desktop.app_path"] = app_paths.get(name, "")
+
+            combo.currentIndexChanged.connect(
+                lambda _i, c=combo: (c.setToolTip(str(c.currentText())), _picked(_i, c)))
+            return combo
+
+        def make_item(key: str):
+            """按 schema 造一个输入控件（下拉 / 文本框 / 步进条）。开关另有处理。"""
+            spec = settings.SCHEMA[key]
+            if key == "mic.device":
+                return _device_combo(key)
+            if key == "desktop.app":
+                return _app_combo()
+            if spec["type"] is str and (spec.get("choices") or []):
+                # 有选项的字符串项走下拉：选项是运行时从 AstrBot 读的
+                combo = NoWheelCombo()
+                combo.setFixedHeight(30)
+                for value, title in spec.get("choices") or []:
+                    combo.addItem(str(title), str(value))
+                current = str(settings.get(key) or spec.get("default") or "")
+                combo.setCurrentIndex(max(combo.findData(current), 0))
+                install_rounded_popup(combo)
+                if key == "asr.provider":
+                    combo.setToolTip("识别服务：内置四家 + AstrBot 里注册的提供商；"
+                                     "和下面的延迟档位互不影响")
+                combo.currentIndexChanged.connect(
+                    lambda _i, k=key, w=combo: pending.__setitem__(k, str(w.currentData() or "")))
+                combo_inputs[key] = combo
+                return combo
+            if spec["type"] is str:
+                # 文本项：改完先挂起，按「保存」才落盘
+                raw = str(settings.get(key) or "")
+                edit = _secret_edit(raw) if spec.get("secret") else QLineEdit(raw)
+                edit.setCursorPosition(0)
+                edit.setFixedHeight(30)
+                hint = str(spec.get("hint") or "")
+                if key == "voice.direct_model":
+                    # 2026-11-12 用户要求：直接显示「当前实际在用」的是哪只——
+                    # 填了就用填的，没填就落到聊天模型上
+                    direct = str(settings.get("voice.direct_model") or "").strip()
+                    chat_model = str(settings.get("llm.model") or "").strip()
+                    effective = direct or chat_model
+                    if effective:
+                        src = "本项" if direct else "聊天模型"
+                        hint = f"当前实际使用：{effective}（来自{src}）"
+                    else:
+                        hint = "留空就跟聊天模型一致"
+                if hint:
+                    edit.setPlaceholderText(hint)
+                    edit.setToolTip(hint)
+                edit.editingFinished.connect(
+                    lambda k=key, w=edit: pending.__setitem__(k, w.text().strip()))
+                return edit
+            return _stepper(key, spec)
+
+        for key in WIRED:
+            spec = settings.SCHEMA[key]
+            _group = str(spec.get("group") or "")
+            if _group and _group != _last_group:
+                _last_group = _group
+                # 同名分组只建一张卡：danmaku.song_direct 这种布尔项会再回到前面的分组，
+                # 那时只把开关收进「开关」卡，不再凭空多一张空卡（2026-11-10 截图里那张空卡）
+                if _group not in _seen_groups:
+                    _seen_groups.add(_group)
+                    # 2026-11-13：分组改名后 GROUP_COLUMNS 全对不上，卡片全挤左列；
+                    # 动态分组交给配平器（哪列行数少放哪列），不再按名字查表。
+                    _frame = add_section(_group)
+                    # 卡顶说明：这张卡改的是哪个模块（settings.GROUP_NOTES）
+                    if _frame is not None:
+                        _desc = (settings.GROUP_NOTES or {}).get(str(_group)) or ""
+                        if _group == "语音识别":
+                            _desc = ("识别服务单独选；延迟档位只调断句和等待时间，两者互不覆盖。"
+                                     "麦克风设备、四家密钥在下面的「高级配置」里。")
+                        if _desc:
+                            _note = QLabel(_desc)
+                            _note.setWordWrap(True)
+                            _note.setStyleSheet(
+                                "QLabel{font-size:10.5pt;color:#86868b;background:transparent;}")
+                            _frame.layout().insertWidget(1, _note)
+            if spec["type"] is bool:
+                # 开关不在这里显示：统一收到下面的「开关」卡片里，数值项在上、开关在下
+                switch_rows.append((spec["label"], ToggleSwitch(
+                    bool(settings.get(key)),
+                    on_change=lambda on, k=key: pending.__setitem__(k, on))))
+                continue
+            if key in ("voice.asr_service", "desktop.asr_service"):
+                # 2026-11-14：识别服务的选项要动态生成（自动那项后面带「当前 xxx」），
+                # 不能直接吃 SCHEMA 里的静态 choices。
+                combo = NoWheelCombo()
+                combo.setFixedHeight(30)
+                choices = (self._asr_service_choices() if key == "voice.asr_service"
+                           else self._desktop_service_choices())
+                for value, title in choices:
+                    combo.addItem(str(title), str(value))
+                chosen = str(settings.get(key) or spec.get("default") or "auto")
+                combo.setCurrentIndex(max(combo.findData(chosen), 0))
+                install_rounded_popup(combo)
+                add_row(str(spec.get("label") or "识别服务"), combo)
+                combo.currentIndexChanged.connect(
+                    lambda _index, w=combo, k=key: pending.__setitem__(
+                        k, str(w.currentData() or "auto")))
+                continue
+
+            if key == "voice.latency_profile":
+                # 语音只露这一项：档位决定识别服务/断句/合并/节奏，解释写在下面两行
+                combo = NoWheelCombo()
+                combo.setFixedHeight(30)
+                for value, title in spec.get("choices") or []:
+                    combo.addItem(str(title), str(value))
+                chosen = str(settings.get(key) or spec.get("default") or "balanced")
+                combo.setCurrentIndex(max(combo.findData(chosen), 0))
+                install_rounded_popup(combo)
+                add_row(str(spec.get("label") or "语音延迟档位"), combo)
+                # 说明行由 add_note 建好再返回，换档时改它的文字
+                note = add_note(settings.PROFILE_TEXT.get(chosen, ""))
+
+                def _pick(_index, w=combo, n=note) -> None:
+                    picked = str(w.currentData() or "")
+                    pending["voice.latency_profile"] = picked
+                    text = settings.PROFILE_TEXT.get(picked, "")
+                    n.setText(text)
+                    n.setMinimumHeight(_note_height(text))
+
+                combo.currentIndexChanged.connect(_pick)
+                # 不改也要落一次：保证派生参数和档位对齐（比如有人手工改过 settings.json）
+                pending[key] = str(combo.currentData() or "")
+                combo_inputs[key] = combo
+
+                # 识别自检：缺密钥/没提供商时，这里直接标红（V1，2026-11-11）
+                self_check = QLabel("自检中…")
+                self_check.setWordWrap(True)
+                self_check.setStyleSheet(
+                    "QLabel{font-size:10.5pt;color:#86868b;background:transparent;}")
+
+                def _refresh_self_check(w=self_check) -> None:
+                    def call():
+                        return get_json(QUEUE + "/asr/state")
+
+                    def done(result, error):
+                        if error is not None or not result:
+                            w.setText("读不到（中台没响应）")
+                            return
+                        if result.get("ok"):
+                            w.setText("正常：" + str(result.get("backend") or "已就绪"))
+                            return
+                        w.setStyleSheet(
+                            "QLabel{font-size:10.5pt;color:#d70015;background:transparent;}")
+                        w.setText(str(result.get("reason") or "识别配置有问题，去看日志"))
+
+                    self._run_bg(call, done)
+
+                _refresh_self_check()
+                continue
+            add_row(str(spec.get("label") or key), make_item(key))
+
+        # ---- 弹幕采集：cookie 填好后要重启采集才生效，单独给两个按钮（2026-11-14 用户要求） ----
+        # 为什么不并进「保存」：保存只落设置，重启是几秒的活，塞进保存会让人以为卡死。
+        add_section("弹幕采集", column="left")
+        # 抖音登录（2026-11-14）：上传浏览器导出的 cookie JSON，后台提字段后验真再登录。
+        # 不要求用户手工拼 k=v; k=v——导出的 JSON 直接丢进来就行。
+        login_state = QLabel("登录态读取中…")
+        login_state.setWordWrap(True)
+        # 2026-11-14 用户反馈「文字显示不完整」：add_row 的行高是给单行控件定的 32px，
+        # 换行标签被挤成一条缝。这里显式给两行高度，并且每行只放一个状态标签。
+        login_state.setMinimumHeight(56)
+        login_state.setStyleSheet(
+            "QLabel{font-size:10.5pt;color:#86868b;background:transparent;}")
+
+        def _refresh_login_state() -> None:
+            def call():
+                return get_json(QUEUE + "/capture/login")
+
+            def done(result, error):
+                if error is not None or not result or not result.get("ok"):
+                    login_state.setText("读不到登录态（中台没响应）")
+                    return
+                if result.get("logged_in"):
+                    login_state.setText("已登录：cookie {} 个字段，采集 pid {}".format(result.get("fields"),
+                                           (result.get("capture") or {}).get("pid") or "?"))
+                else:
+                    login_state.setText("未登录：点「上传 Cookie JSON」选浏览器导出的文件")
+
+            self._run_bg(call, done)
+
+        def _upload_cookie() -> None:
+            from PySide6.QtWidgets import QFileDialog
+
+            path, _kind = QFileDialog.getOpenFileName(
+                self, "选择浏览器导出的 Cookie JSON", "", "JSON 文件 (*.json);;所有文件 (*)")
+            if not path:
+                return
+            try:
+                with open(path, "r", encoding="utf-8-sig") as handle:
+                    raw = handle.read()
+            except OSError as error:
+                login_state.setText(f"读文件失败：{str(error)[:50]}")
+                return
+            login_state.setText("正在验证并登录…")
+
+            def call():
+                return post_json(QUEUE + "/capture/login", {"raw": raw})
+
+            def done(result, error):
+                data = result if isinstance(result, dict) else {}
+                if error is not None:
+                    login_state.setText(f"登录失败：{str(error)[:50]}")
+                elif data.get("ok"):
+                    login_state.setText("已登录：{}（cookie {} 个字段，采集 pid {}）".format(data.get("nickname") or "未知账号",
+                                           data.get("fields"), data.get("pid") or "?"))
+                else:
+                    login_state.setText("登录失败：{}".format(str(data.get("error") or "cookie 无效")[:60]))
+                _refresh_capture_state()
+
+            self._run_bg(call, done)
+
+        def _logout_cookie() -> None:
+            login_state.setText("正在退出登录…")
+
+            def call():
+                return post_json(QUEUE + "/capture/logout", {})
+
+            def done(result, error):
+                data = result if isinstance(result, dict) else {}
+                if error is not None or not data.get("ok"):
+                    login_state.setText("退出失败：{}".format(str(data.get("error") or error or "中台没响应")[:50]))
+                else:
+                    login_state.setText("已退出登录：cookie 已删除，采集回到游客身份")
+                _refresh_login_state()
+                _refresh_capture_state()
+
+            self._run_bg(call, done)
+
+        login_btns = QWidget()
+        login_row = QHBoxLayout(login_btns)
+        login_row.setContentsMargins(0, 0, 0, 0)
+        login_row.setSpacing(8)
+        for _text, _slot in (("上传 Cookie", _upload_cookie),
+                             ("退出登录", _logout_cookie)):
+            _b = QPushButton(_text)
+            _b.setObjectName("pill")
+            _b.setFixedHeight(30)
+            # 按钮文字被省略号截断过（显示成「Cookie…」）：给足最小宽度
+            _b.setMinimumWidth(104)
+            _b.clicked.connect(lambda _checked=False, fn=_slot: fn())
+            login_row.addWidget(_b)
+        add_row("抖音登录", login_btns)
+        add_row("登录状态", login_state)
+        capture_state = QLabel("读状态中…")
+        capture_state.setWordWrap(True)
+        capture_state.setMinimumHeight(56)
+        capture_state.setStyleSheet(
+            "QLabel{font-size:10.5pt;color:#86868b;background:transparent;}")
+
+        def _refresh_capture_state() -> None:
+            def call():
+                return get_json(QUEUE + "/capture/state")
+
+            def done(result, error):
+                if error is not None or not result or not result.get("ok"):
+                    capture_state.setText("读不到采集状态（中台没响应）")
+                    return
+                bits = []
+                for key, title in (("douyin", "抖音"), ("bilibili", "B站")):
+                    row = (result.get("captures") or {}).get(key) or {}
+                    if not row.get("alive"):
+                        bits.append(f"{title}：没在跑")
+                        continue
+                    age = row.get("age")
+                    when = ("%d 秒前" % int(age)  # noqa: UP031
+                            if isinstance(age, (int, float)) and age >= 0 else "未知")
+                    flag = "（可能卡死）" if row.get("hung") else ""
+                    bits.append("{}：采集中 pid {}，最后事件 {}{}".format(title, row.get("pid") or "?", when, flag))
+                capture_state.setText("；".join(bits))
+
+            self._run_bg(call, done)
+
+        def _restart_capture(kind: str, title: str) -> None:
+            capture_state.setText(f"正在重启 {title} 采集…")
+
+            def call():
+                return post_json(QUEUE + "/capture/restart", {"key": kind})
+
+            def done(result, error):
+                data = result if isinstance(result, dict) else {}
+                if error is not None:
+                    capture_state.setText(f"重启 {title} 采集失败：{str(error)[:40]}")
+                elif not data.get("ok"):
+                    reason = data.get("error") or "进程没起来，看 data\\services 日志"
+                    capture_state.setText(f"重启 {title} 采集失败：{str(reason)[:60]}")
+                else:
+                    capture_state.setText("{} 采集已重启（pid {}）".format(title, data.get("pid") or "?"))
+                _refresh_capture_state()
+
+            self._run_bg(call, done)
+
+        for _kind, _title in (("douyin", "抖音"), ("bilibili", "B站")):
+            _btn = QPushButton(f"重启{_title}采集")
+            _btn.setObjectName("pill")
+            _btn.setFixedHeight(30)
+            _btn.clicked.connect(
+                lambda _checked=False, k=_kind, t=_title: _restart_capture(k, t))
+            add_row(f"{_title}采集", _btn)
+        add_row("采集状态", capture_state)
+        _refresh_capture_state()
+        _refresh_login_state()
+
+        # ---- 模型设置：三个下拉，选完就知道用哪个（2026-11-12 用户要求） ----
+        # 原来「模型总览」只读 + 「语音识别」另开一张卡，两处割裂；
+        # 现在合成一页：文字聊天 / 语音识别 / 看图识别 各一个下拉，选完即生效。
+        add_section("模型设置", column="right")
+
+        def _readonly(value: str) -> QLabel:
+            label = QLabel(value)
+            label.setWordWrap(True)
+            label.setStyleSheet(
+                "QLabel{font-size:10.5pt;color:#1d1d1f;background:transparent;padding:2px 0;}")
+            return label
+
+        try:
+            from lib import llm_pick as _pick
+            _chat = _pick.chat_conn(str(settings.get("llm.chat_provider") or ""))
+        except Exception as error:  # noqa: BLE001 - 读不到就把原因显示出来，别装正常
+            _pick = None
+            _chat = {}
+            log.warning("[设置] 读模型连接失败：%s", error)
+        _chat_model = str(_chat.get("model") or "未配置")
+        _chat_base = str(_chat.get("base") or "")
+        add_row("文字聊天模型", make_item("llm.chat_provider"))
+
+        add_row("看图识别模型", make_item("vision.provider"))
+        # 语音延迟档位：随识别一起从「语音识别」卡并进来
+        add_row("语音延迟档位", make_item("voice.latency_profile"))
+        # 语音直连：可以单独挑一个提供商（AstrBot 池子里的都能选），默认跟文字聊天
+        add_row("语音直连", make_item("voice.direct_provider"))
+        # 允许工具 / 允许联网：2026-11-12 从面板「直播设置」卡挪进设置页，
+        # 它们属于「语音直连能给到什么权限」，和上面这个下拉是一件事。
+        for _key, _tip in (("voice.direct_tools", "开：语音里可以点歌/查东西；关：只聊天"),
+                           ("voice.direct_web", "开：语音里能联网搜；关：不搜")):
+            _toggle_row = ToggleSwitch(
+                bool(settings.get(_key)),
+                on_change=lambda on, k=_key: pending.__setitem__(k, bool(on)))
+            add_row(str(settings.SCHEMA[_key].get("label") or _key), _toggle_row)
+        # 识别自检：原来挂在「语音识别」卡上，那张卡并进来后这行也跟过来
+        self_check = QLabel("读取中…")
+        self_check.setWordWrap(True)
+        self_check.setStyleSheet(
+            "QLabel{font-size:10.5pt;color:#86868b;background:transparent;}")
+        def _refresh_self_check() -> None:
+            def call():
+                return get_json(QUEUE + "/asr/state")
+
+            def done(result, error):
+                if error is not None or not result:
+                    self_check.setText("读不到（中台没响应）")
+                    return
+                if result.get("ok"):
+                    self_check.setText("正常：" + str(result.get("backend") or "已就绪"))
+                    return
+                self_check.setStyleSheet(
+                    "QLabel{font-size:10.5pt;color:#d70015;background:transparent;}")
+                self_check.setText(str(result.get("reason") or "识别配置有问题，去看日志"))
+
+            self._run_bg(call, done)
+
+        _refresh_self_check()
+        # 注：「实际在用」「AstrBot 插件」两行是只读状态，2026-11-12 挪到左列「运行状态」卡，
+        # 让「模型设置」这张卡只留下真能改的东西，两列高度也更齐。
+
+
+        # ---- 模型 API 设置：默认折叠，配一次就不动的东西都收在这里 ----
+        # 2026-11-12：原「高级配置」改名。识图三项（地址/Key/模型名）从账号页搬进来，
+        # 所有模型的「API Key / 接口地址 / 模型名」都集中在这一处。
+        ADVANCED = ("llm.base_url", "llm.api_key", "llm.model",
+                    "account.vision_base", "account.vision_key", "account.vision_model",
+                    "voice.direct_model",
+                    "voice.direct_base", "voice.direct_key")
+        # 2026-11-14：7 个本地语音密钥行删掉——识别密钥统一在 AstrBot 插件里填，
+        # 这里再摆一份就是两个入口改同一件事（键仍在 SCHEMA 里，llm_pick 照样能读）。
+        add_section("模型 API 设置", column="left")
+        # 2026-11-12 用户要求：高级配置常显，不再做成折叠开关。
+        # 以前点开关会插入/移除二十来行，下面的卡片和开关位置整体跳一下。
+        # 2026-11-12 用户要求恢复折叠按钮：二十来项全铺着太长，
+        # 点开关才展开，默认收起（折叠状态不写盘，每次都从收起开始）。
+        _adv_rows = []
+
+        def _toggle_advanced(on: bool) -> None:
+            """展开/收起高级项，并**把滚动位置锁回原处**。
+
+            2026-11-12 用户反馈「开关前后位置不一致」：收起时卡片只有一行，
+            展开后多出十几行，整页重排导致开关上下跳。
+            这里在切换前后记住滚动条位置、切换后恢复，开关就待在原地。
+            """
+            from PySide6.QtCore import QTimer as _T
+            from PySide6.QtWidgets import QScrollArea as _SA
+
+            area = next((a for a in dialog.findChildren(_SA) if a.isVisible()), None)
+            before = area.verticalScrollBar().value() if area is not None else 0
+            for label, widget in _adv_rows:
+                label.setVisible(bool(on))
+                widget.setVisible(bool(on))
+            if area is not None:
+                _T.singleShot(0, lambda: area.verticalScrollBar().setValue(before))
+
+        add_row("显示高级配置", ToggleSwitch(False, on_change=_toggle_advanced))
+        # 固定第二列最小宽度（2026-11-13）：高级项收起时这一列会缩到最宽控件的一半，
+        # 开关跟着往左移；给列一个下限，开关就钉在原地。
+        try:
+            card["grid"].setColumnMinimumWidth(1, 240)
+        except Exception:  # noqa: BLE001, S110
+            pass
+        _last_adv_group = ""
+
+        def _adv_header(text: str):
+            """高级区里的小标题：同 group 归在一起，用户能一眼分出
+            聊天 / 识图 / 语音识别 / 语音直连（2026-11-12 用户要求）。"""
+            line = QLabel(text)
+            line.setObjectName("section")
+            card["grid"].addWidget(line, card["row"], 0, 1, 2)
+            card["row"] += 1
+            line.setVisible(False)
+            _adv_rows.append((line, line))
+            return line
+
+        for _key in ADVANCED:
+            if _key not in settings.SCHEMA:
+                continue
+            _spec = settings.SCHEMA[_key]
+            _group = str(_spec.get("group") or "")
+            if _group and _group != _last_adv_group:
+                _last_adv_group = _group
+                _adv_header(_group)
+            _label, _widget = add_row(str(_spec.get("label") or _key), make_item(_key))
+            _label.setVisible(False)
+            _widget.setVisible(False)
+            _adv_rows.append((_label, _widget))
+
+        # 开关单独一张卡（用户要求：放到加减调整项的下面，别和数值混在一张卡里）
+        add_section("开关", column="left")
+        add_row("开机自启", self.autostart_toggle)
+        for switch_label, toggle in switch_rows:
+            add_row(switch_label, toggle)
+        # RVC 变声以前混在「密钥与输出」里，它其实是个开关：挪到开关卡，同类同外观
+        if "voice.rvc_enabled" in settings.SCHEMA:
+            add_row("RVC 变声", ToggleSwitch(
+                bool(settings.get("voice.rvc_enabled")),
+                on_change=lambda on: pending.__setitem__("voice.rvc_enabled", on)))
+
+        lay.addLayout(columns_row)
+
+        # 运行环境（OBS 信息）不在这里显示：OBS 自己就能看，别在设置页重复一遍
+
+        # 账号与密钥：按用途拆成几张卡（音乐 / 识图 / 开播通知），别混在一张里
+        account_keys = [key for key, spec in settings.SCHEMA.items()
+                        if str(spec.get("location") or "") == "account"]
+        account_inputs = {}
+        ACCOUNT_GROUPS = (("live_notice", "开播通知"),)
+        # 网易云登录态：显示当前账号 + 退出登录（S7）。以前只有一个 cookie 输入框，
+        # 换号成功了看不出、失败了也不知道（2026-11-11 用户反馈「没法换账号」）。
+        _netease_label: dict = {"widget": None}
+
+        def _refresh_netease_status() -> None:
+            label = _netease_label.get("widget")
+            if label is None:
+                return
+
+            def call():
+                return get_json(QUEUE + "/netease/status")
+
+            def done(result, error):
+                widget = _netease_label.get("widget")
+                if widget is None:
+                    return
+                if error is not None or not result:
+                    widget.setText("读不到登录状态（中台没响应）")
+                    return
+                if result.get("logged_in"):
+                    widget.setText("已登录：" + (str(result.get("nickname") or "")
+                                              or str(result.get("uid") or "") or "（未知昵称）"))
+                else:
+                    widget.setText("未登录：粘 MUSIC_U 后点保存")
+
+            self._run_bg(call, done)
+
+        def _netease_logout() -> None:
+            label = _netease_label.get("widget")
+            if label is not None:
+                label.setText("正在退出…")
+
+            def call():
+                post_json(QUEUE + "/netease/logout", {})
+                return get_json(QUEUE + "/netease/status")
+
+            def done(result, error):
+                widget = _netease_label.get("widget")
+                if error is not None or not result:
+                    if widget is not None:
+                        widget.setText("退出失败：中台没响应")
+                    return
+                edit = account_inputs.get("account.netease_cookie")
+                if edit is not None:
+                    edit.setText("")
+                if widget is not None:
+                    widget.setText("未登录：已退出")
+
+            self._run_bg(call, done)
+
+        def _account_group(key: str) -> str:
+            tail = key.split(".", 1)[-1]
+            for prefix, title in ACCOUNT_GROUPS:
+                if tail.startswith(prefix):
+                    return title
+            return "音乐平台账号"
+
+        account_frames = {}
+        for title in [name for _, name in ACCOUNT_GROUPS] + ["音乐平台账号"]:
+            keys = [key for key in account_keys if _account_group(key) == title]
+            if not keys:
+                continue
+            # 列分配按行数配平：音乐账号/开播通知/识图放左栏，其余归右栏（两列各 22 行）
+            # 列分配按行数配平：左栏放模型/识图，右栏放账号和开播通知（两列底部才齐）
+            _column = "right"
+            account_frames[title] = add_section(title, column=_column)
+            for key in keys:
+                spec = settings.SCHEMA[key]
+                if key == "account.netease_cookie":
+                    # 只显示登录态 + 退出登录。
+                    # 2026-11-12：cookie 输入框删掉——登录统一走扫码（面板首次点背景歌单时触发），
+                    # 退出登录后下次点背景歌单会回到同一个扫码流程。键与已存值保留，播放链路照读。
+                    label = QLabel("读取中…")
+                    label.setWordWrap(True)
+                    label.setStyleSheet(
+                        "QLabel{font-size:10.5pt;color:#1d1d1f;background:transparent;}")
+                    add_row("网易云账号", label)
+                    _netease_label["widget"] = label
+                    logout_btn = QPushButton("退出登录")
+                    logout_btn.setFixedHeight(26)
+                    logout_btn.setCursor(Qt.PointingHandCursor)
+                    logout_btn.setStyleSheet(
+                        "QPushButton{background:#ffffff;border:1px solid #e0e0e6;border-radius:8px;"
+                        "font-size:11pt;color:#1d1d1f;padding:0 10px;}"
+                        "QPushButton:hover{background:#f2f2f7;}")
+                    logout_btn.clicked.connect(_netease_logout)
+                    add_row("登录操作", logout_btn)
+                    continue
+                raw = str(settings.get(key) or "")
+                edit = _secret_edit(raw) if spec.get("secret") else QLineEdit(raw)
+                edit.setCursorPosition(0)
+                edit.setPlaceholderText(str(spec.get("hint") or ""))
+                add_row(str(spec.get("label") or key), edit)
+                account_inputs[key] = edit
+        _refresh_netease_status()
+
+        # 识图/ASR/嵌入这些填 API 的项，AstrBot 那边本来就有一份配置：
+        # 这里只做数据同步（读过来给个提示、空字段自动带上），不改它的运行链路
+        try:
+            from lib import astrbot_providers as _ap
+
+            _providers_hint = _ap.summary()
+            if _providers_hint and "识图" in account_frames:
+                _hint = QLabel(_providers_hint)
+                _hint.setWordWrap(True)
+                _hint.setStyleSheet("QLabel{font-size:10.5pt;color:#86868b;background:transparent;}")
+                account_frames["识图"].layout().addWidget(_hint)
+            _vision = _ap.pick("vision")
+            if _vision:
+                for _key, _value in (("account.vision_key", _vision.get("key")),
+                                     ("account.vision_base", _vision.get("base")),
+                                     ("account.vision_model", _vision.get("model"))):
+                    _widget = account_inputs.get(_key)
+                    if _widget is not None and _value and not _widget.text().strip():
+                        _widget.setText(_value)
+                        _widget.setCursorPosition(0)
+        except Exception as _error:  # noqa: BLE001 - 读不到 AstrBot 配置不影响设置页
+            log.warning("[设置] 读取 AstrBot 模型提供商失败：%s", _error)
+
+
+        # 依赖安装路径：统一放页面最下面，不跟别的内容混在一张卡里。
+        # 只露「用户可能要改的」：解释器、采集库、AstrBot 根目录、桌宠目录、识别模型
+        # 这些都有默认值/自动探测，摆出来只会让人以为必须填（2026-11-08 用户要求）。
+        HIDDEN_PATH_KEYS = {
+            "path.python",          # 默认用打包的解释器
+            "path.douyin_vendor",   # 自动找 _vendor / 上一级
+            "path.astrbot_root",    # 自动找带 .astrbot 的主目录
+            "path.pet_dir",         # 默认 _vendor/dsh-pet-indesktop
+        }
+        path_keys = [key for key, spec in settings.SCHEMA.items()
+                     if str(spec.get("location") or "") == "path"
+                     and key not in HIDDEN_PATH_KEYS]
+        path_inputs = {}
+        if path_keys:
+            path_card = add_section("依赖路径", full=True)
+            # 2026-11-14 用户要求：依赖路径放回页面最底部（原来为了好找置顶过）
+            # 路径卡片行距放宽一点：这一栏每行都有输入框/选择按钮，挤太近会顶到卡片下边
+            for _index in range(path_card.layout().count()):
+                _inner = path_card.layout().itemAt(_index).layout()
+                if _inner is not None:
+                    _inner.setVerticalSpacing(8)
+                    break
+            path_hint = QLabel("改完要重启对应服务才生效；没装的就留空，对应服务会显示「未设置」。")
+            path_hint.setWordWrap(True)
+            path_hint.setStyleSheet("QLabel{font-size:10.5pt;color:#86868b;background:transparent;}")
+            path_card.layout().insertWidget(1, path_hint)
+
+            def _pick_path(target: QLineEdit, want_dir: bool) -> None:
+                """选目录或选程序：每一行都有这个按钮，两列输入框宽度才一致（对齐）。"""
+                from PySide6.QtWidgets import QFileDialog
+
+                if want_dir:
+                    chosen = QFileDialog.getExistingDirectory(
+                        dialog, "选择目录", target.text().strip() or os.path.expanduser("~"))
+                    if chosen:
+                        target.setText(chosen)
+                    return
+                chosen, _filter = QFileDialog.getOpenFileName(
+                    dialog, "选择要启动的程序", target.text().strip(),
+                    "程序 (*.exe *.lnk *.bat);;所有文件 (*)")
+                if chosen:
+                    target.setText(chosen)
+
+            path_cells = []
+            for key in path_keys:
+                spec = settings.SCHEMA[key]
+                edit = QLineEdit(str(settings.get(key) or ""))
+                edit.setCursorPosition(0)
+                edit.setFixedHeight(30)
+                edit.setPlaceholderText(str(spec.get("hint") or ""))
+                path_inputs[key] = edit
+                want_dir = key not in ("path.douyin_app", "path.bilibili_app", "path.obs_exe")
+                picker = QPushButton("选择…")
+                # 按钮比行高矮一截：和 30 高的输入框齐平会顶到卡片下边被裁掉
+                picker.setFixedHeight(26)
+                picker.setFixedWidth(64)
+                picker.setStyleSheet(
+                    "QPushButton{background:#ffffff;border:1px solid #e0e0e6;"
+                    "border-radius:8px;font-size:11pt;color:#1d1d1f;padding:0;}"
+                    "QPushButton:hover{background:#f2f2f7;}")
+                picker.clicked.connect(
+                    lambda _checked=False, w=edit, d=want_dir: _pick_path(w, d))
+                cell = QWidget()
+                cell_box = QHBoxLayout(cell)
+                cell_box.setContentsMargins(0, 0, 0, 0)
+                cell_box.setSpacing(8)
+                cell_box.addWidget(edit, 1)
+                cell_box.addWidget(picker)
+                # 行高留 2px：和输入框齐平时，输入框下边框会被行/卡片裁掉
+                cell.setFixedHeight(32)
+                path_cells.append((str(spec.get("label") or key), cell))
+
+            # 两列排：9 项拆成 5+4，卡片高度砍掉一半，底部不再拖一长条空白
+            path_grid = QGridLayout()
+            path_grid.setContentsMargins(0, 0, 0, 0)
+            path_grid.setHorizontalSpacing(10)
+            path_grid.setVerticalSpacing(8)
+            half = (len(path_cells) + 1) // 2
+            for index, (cell_title, cell_widget) in enumerate(path_cells):
+                left_side = index < half
+                row_index = index if left_side else index - half
+                cell_label = QLabel(cell_title + "：")
+                cell_label.setFixedHeight(32)
+                cell_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                base_col = 0 if left_side else 2
+                path_grid.addWidget(cell_label, row_index, base_col)
+                path_grid.addWidget(cell_widget, row_index, base_col + 1)
+            for base_col in (0, 2):
+                path_grid.setColumnMinimumWidth(base_col, 118)
+                path_grid.setColumnStretch(base_col + 1, 1)
+            if len(path_cells) % 2:
+                # 9 项排 5+4，右列少一格：拿一句提示填上，别留一个空槽
+                note = QLabel("留空 = 这台机没装，对应服务会显示「未设置」")
+                note.setWordWrap(True)
+                note.setStyleSheet("QLabel{font-size:10.5pt;color:#86868b;background:transparent;}")
+                path_grid.addWidget(note, len(path_cells) - half, 2, 1, 2)
+            path_card.layout().addLayout(path_grid)
+
+        # 不再让「每列最后一张卡吃满列高」：那样卡片底下会空一大块（2026-11-08 用户反馈）。
+        # 现在卡片只按内容长高，列尾留白交给列的 stretch。
+        _mark("卡片")
+
+        scroll = QScrollArea()
+        # S1：页面卡片多，顶部给一个搜索框，按标题/行名过滤卡片（2026-11-11）
+        search = QLineEdit()
+        search.setPlaceholderText("搜索设置项（如：房间号、密钥、音量）")
+        search.setFixedHeight(30)
+        lay.insertWidget(0, search)
+
+        def _filter_cards(text: str) -> None:
+            query = str(text or "").strip()
+            for frame in body.findChildren(QFrame, "card"):
+                if not query:
+                    frame.setVisible(True)
+                    continue
+                texts = [item.text() for item in frame.findChildren(QLabel) if item.text()]
+                frame.setVisible(query in " ".join(texts))
+
+        search.textChanged.connect(_filter_cards)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        # 横向滚动条没意义：内容按宽度自适应，只在纵向上滚
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
+
+        # 打开时把滚动条拉回顶部。
+        # 2026-11-12 截图验收发现：定稿版一打开就停在最底下（左列末尾「运行状态」、
+        # 右列末尾「音乐平台账号」在最下方），顶部「状态信息」「模型设置」两张卡
+        # 直接被滚出去，用户会以为设置项丢了。多半是焦点落在下面某个按钮上。
+        def _scroll_to_top() -> None:
+            bar = scroll.verticalScrollBar()
+            if bar is not None:
+                bar.setValue(0)
+
+        QTimer.singleShot(0, _scroll_to_top)
+        QTimer.singleShot(80, _scroll_to_top)
+        QTimer.singleShot(300, _scroll_to_top)
+
+        buttons = QHBoxLayout()
+        buttons.setContentsMargins(0, 6, 0, 0)
+        buttons.setSpacing(10)
+        # 底栏：左边版本 + 检查更新，中间说明，右边取消/保存
+        buttons.addWidget(version_label)
+        buttons.addWidget(update_button)
+        # 安装向导：首次启动会自动弹，这里给一个随时能重开的入口
+        # （和成熟软件一样：向导不是一次性的，配坏了能回来重跑）
+        wizard_button = QPushButton("安装向导")
+        # 与「取消」同类按钮同尺寸、同圆角（规范 H4/H11）
+        wizard_button.setFixedSize(96, 34)
+        wizard_button.setStyleSheet("QPushButton{padding:0;border-radius:9px;font-size:12pt;}")
+        wizard_button.setToolTip("重新跑一遍首次设置向导：逐项检查缺什么")
+        buttons.addWidget(wizard_button)
+
+        def _open_wizard_here() -> None:
+            # 先关设置页，再在主界面上开向导：向导是全局性的流程，
+            # 压在设置页上面会显得像设置的子页面（2026-11-12 用户要求）。
+            dialog.reject()
+            from PySide6.QtCore import QTimer as _WizQTimer
+
+            _WizQTimer.singleShot(0, self.open_setup_wizard)
+
+        wizard_button.clicked.connect(_open_wizard_here)
+        buttons.addStretch(1)
+        _foot_hint = QLabel("改完点保存生效；目录类改动要重启对应服务")
+        _foot_hint.setStyleSheet("QLabel{font-size:10.5pt;color:#86868b;background:transparent;}")
+        buttons.addWidget(_foot_hint)
+        buttons.addStretch(1)
+        cancel = QPushButton("取消")
+        save = QPushButton("保存")
+        save.setObjectName("primary")
+        # 两个按钮必须一样大：固定尺寸 + 一样的 padding，避免主按钮胖一圈
+        for _btn in (cancel, save):
+            _btn.setFixedSize(96, 34)
+            _btn.setStyleSheet("QPushButton{padding:0;border-radius:9px;font-size:12pt;}")
+        # 主按钮颜色交给窗口样式表里的 QPushButton#primary（1.1.98 改）：
+        # 以前这里把 ACCENT 写死进行内样式，主题换色后已经打开的对话框不会跟着变
+        cancel.clicked.connect(dialog.reject)
+
+        def do_save() -> None:
+            current = str(mode.currentData() or "douyin")
+            payload = {"mode": current,
+                       "douyin_room": douyin_room.text().strip(),
+                       "bilibili_room": bili_room.text().strip()}
+            restore_later = []
+            source_changed = (current != origin["mode"]
+                              or payload["douyin_room"] != origin["douyin_room"]
+                              or payload["bilibili_room"] != origin["bilibili_room"])
+            # 下拉框不会自己写 pending（文本项是 textChanged 时写），保存时补一次
+            for key, widget in combo_inputs.items():
+                if isinstance(widget, QComboBox):
+                    pending[key] = str(widget.currentData() or "")
+            for key, edit in account_inputs.items():
+                pending[key] = edit.text().strip()
+            for key, edit in path_inputs.items():
+                pending[key] = edit.text().strip()
+            # 保存前拍一份快照：保存后逐项对比，只重载动过的部分（2026-11-09 用户要求）
+            before = settings.all()
+            # 1) 本地设置先落盘：毫秒级，不等网络
+            for key, value in pending.items():
+                try:
+                    settings.set(key, value)
+                    log_action(f"设置 {key}={settings.log_value(key, value)}", True)
+                    if settings.SCHEMA[key]["apply"] == "restart":
+                        restore_later.append(settings.SCHEMA[key]["label"])
+                except Exception as error:  # noqa: BLE001 - 一项失败不影响别的项保存
+                    log_action(f"设置 {key}", False, str(error))
+                    self.status.setText(f"设置保存失败：{str(error)[:40]}")
+            changed = [key for key, value in pending.items() if before.get(key) != value]
+            asr_changed = [key for key in changed
+                           if key.startswith(("voice.mic_", "asr."))]
+            if changed:
+                log_action("设置保存变更", True, "、".join(changed)[:120])
+            cookie = str(pending.get("account.netease_cookie") or "").strip()
+            # 2026-11-14：抖音 cookie 走自己的落盘（data/douyin_cookie.json）+ 重启采集，
+            # 和网易云那条一样丢后台，别让人点一下保存等好几秒。
+            douyin_cookie = str(pending.get("capture.douyin_cookie") or "").strip()
+            self.status.setText("设置已保存，正在同步…")
+            _clear_dirty()
+            dialog.accept()
+            self._sync_frequency_lock()
+
+            # 2) 联网的活全扔后台：切平台要停采集再拉起（几秒）、网易云登录要联网，
+            #    以前都在保存按钮里同步做，用户点一下要等好几秒（2026-11-07 用户反馈）
+            def work():
+                reloaded = []
+                netease_result = None
+                douyin_result = None
+                if source_changed:
+                    post_json(QUEUE + "/live/source", payload)
+                if cookie:
+                    try:
+                        netease_result = post_json(QUEUE + "/netease/login", {"cookie": cookie})
+                    except Exception as error:  # noqa: BLE001 - 登录失败要让用户看见原因
+                        netease_result = {"ok": False, "error": str(error)[:60]}
+                if douyin_cookie:
+                    # 落盘 → 重启采集，两步都算成功才算生效：采集只在启动时读一次 cookie，
+                    # 不重启进程，填了也白填。
+                    try:
+                        pairs = []
+                        for part in douyin_cookie.replace("\n", " ").split(";"):
+                            name, sep, value = part.strip().partition("=")
+                            if sep and name.strip() and value.strip():
+                                pairs.append({"name": name.strip(),
+                                              "value": value.strip()})
+                        if not pairs:
+                            raise ValueError("没解析出任何 k=v 字段，是不是复制成了响应头")
+                        target = os.path.join(HERE, "data", "douyin_cookie.json")
+                        os.makedirs(os.path.dirname(target), exist_ok=True)
+                        with open(target, "w", encoding="utf-8") as handle:
+                            json.dump(pairs, handle, ensure_ascii=False, indent=1)
+                        douyin_result = post_json(QUEUE + "/capture/restart", {"key": "douyin"})
+                        douyin_result["fields"] = len(pairs)
+                    except Exception as error:  # noqa: BLE001 - 失败要让人看见原因
+                        douyin_result = {"ok": False, "error": str(error)[:80]}
+                post_json(QUEUE + "/app/config", {"set": {}})
+                # 识别相关改了就重开麦克风：流式会话只在启动时判定，不重开凭据填了也不生效
+                if any(key.startswith("desktop.") for key in changed):
+                    # 电脑声音换了应用/提供商：必须让中台重开监听才会读到新设置。
+                    # 以前这里没通知，界面上改了也不生效（用户以为「保存不了」）
+                    try:
+                        post_json(QUEUE + "/desktop/enable", {"on": True})
+                        reloaded.append("电脑声音")
+                    except Exception as error:  # noqa: BLE001
+                        self.status.setText(f"电脑声音重载失败：{str(error)[:40]}")
+                if asr_changed:
+                    try:
+                        info = post_json(QUEUE + "/mic/reload", {})
+                        if (info or {}).get("ok"):
+                            reloaded.append("识别")
+                    except Exception as error:  # noqa: BLE001 - 重载失败要告诉用户
+                        self.status.setText(f"识别重载失败：{str(error)[:40]}")
+                # 屏幕识别开关现在只在设置页里：写完设置还要让截屏线程真的起停
+                # （以前是面板开关直接调 /screen/vision，搬走后必须在这里补一次）
+                if "screen.enabled" in changed:
+                    try:
+                        post_json(QUEUE + "/screen/vision",
+                                  {"on": bool(pending.get("screen.enabled"))})
+                    except Exception as error:  # noqa: BLE001 - 失败要告诉用户
+                        self.status.setText(f"屏幕识别开关没生效：{str(error)[:40]}")
+                # 模型提供商：只用 AstrBot 的；选中哪个就用哪个（插件直接读 AstrBot，不存第二份）
+                try:
+                    from lib import appconfig, llm_pick
+
+                    vision_id = str(settings.get("vision.provider") or "")
+                    if vision_id:
+                        conn = llm_pick.conn(vision_id, "vision")
+                        if conn:
+                            settings.set("account.vision_base", conn["base"])
+                            settings.set("account.vision_key", conn["key"])
+                            settings.set("account.vision_model", conn["model"])
+                            appconfig.apply_to_files()
+                            reloaded.append("识图模型")
+                except Exception as error:  # noqa: BLE001 - 同步失败不影响别的设置
+                    self.status.setText(f"识图模型同步失败：{str(error)[:40]}")
+                return {"reloaded": reloaded, "netease": netease_result,
+                        "douyin": douyin_result}
+
+            def done(result, error):
+                if error is not None:
+                    self.status.setText(f"后台同步失败：{str(error)[:40]}")
+                    return
+                reloaded = []
+                netease_result = None
+                douyin_result = None
+                if isinstance(result, dict):
+                    reloaded = result.get("reloaded") or []
+                    netease_result = result.get("netease")
+                    douyin_result = result.get("douyin")
+                elif isinstance(result, list):
+                    reloaded = result
+                if douyin_result is not None:
+                    if douyin_result.get("ok"):
+                        self.status.setText("设置已保存，抖音采集已重启（{} 个 cookie 字段）".format(douyin_result.get("fields", "?")))
+                    else:
+                        self.status.setText("设置已保存，抖音采集没起来："
+                                            + str(douyin_result.get("error") or "看 data\\services 日志")[:50])
+                    return
+                if netease_result is not None:
+                    if netease_result.get("ok", True):
+                        who = str(netease_result.get("nickname") or "")
+                        self.status.setText("设置已保存，网易云已登录" + (f"：{who}" if who else ""))
+                    else:
+                        self.status.setText("设置已保存，但网易云登录失败："
+                                            + str(netease_result.get("error") or "cookie 无效或已过期")[:40])
+                    return
+                if reloaded:
+                    self.status.setText("设置已保存，已热重载：" + "、".join(reloaded))
+                elif restore_later:
+                    self.status.setText("{} 已保存，重启中台后生效".format("、".join(restore_later)))
+                else:
+                    self.status.setText("设置已保存")
+
+            self._run_bg(work, done)
+
+        def _save_clicked() -> None:
+            """点「保存」的唯一入口：任何异常都必须在界面上说出来。
+
+            2026-11-10 现场：do_save 里引用了一个不存在的 `voice_inputs`，每点一次就抛
+            NameError，而按钮回调没人接异常，表现就是「保存点不动、界面一点反应都没有」。
+            这类错不能再静默——写进状态栏 + 动作流水，自己也能从 console_fault.log 查。
+            """
+            try:
+                do_save()
+            except Exception as error:  # noqa: BLE001 - 保存失败必须让用户看见
+                self.status.setText(f"保存失败：{str(error)[:60]}")
+                log_action("设置保存异常", False, f"{type(error).__name__}: {error}"[:150])
+
+        save.clicked.connect(_save_clicked)
+        # 未保存提示：这个页里数字、文本、下拉都按「保存」才落盘，但以前界面上
+        # 完全没有「你改了还没存」的迹象，点完步进以为已经生效（2026-11-08 验收发现）
+        _dirty = {"on": False}
+        _armed = {"on": False}   # 打开瞬间控件在设初值，这段不算「用户改动」
+
+        def _mark_dirty(*_args) -> None:
+            if not _armed["on"] or _dirty["on"]:
+                return
+            _dirty["on"] = True
+            _foot_hint.setText("有未保存的改动，点「保存」生效")
+            _foot_hint.setStyleSheet(
+                f"QLabel{{font-size:10.5pt;color:{ACCENT};background:transparent;}}")
+
+        def _clear_dirty() -> None:
+            _dirty["on"] = False
+            _foot_hint.setText("改完点保存生效；目录类改动要重启对应服务")
+            _foot_hint.setStyleSheet("QLabel{font-size:10.5pt;color:#86868b;background:transparent;}")
+
+        for _w in dialog.findChildren(QLineEdit):
+            _w.textChanged.connect(_mark_dirty)
+        for _w in dialog.findChildren(QComboBox):
+            _w.currentIndexChanged.connect(_mark_dirty)
+        for _w in dialog.findChildren(QAbstractButton):
+            _w.toggled.connect(_mark_dirty)
+        # 数值步进是 QPushButton（不可勾选），toggled 不触发，单独挂 clicked
+        for _w in dialog.findChildren(QPushButton):
+            if (_w.text() or "").strip() in ("+", "−", "-", "A+", "A-"):
+                _w.clicked.connect(_mark_dirty)
+        buttons.addWidget(cancel)
+        buttons.addWidget(save)
+        outer.addLayout(buttons)
+        _mark("按钮")
+        _built = _t.perf_counter() - _settings_t0
+        # 打开设置有多快是用户能直接感觉到的，记一行进日志方便回头查（低频，不刷屏）
+        try:
+            log.info("[设置] 打开耗时 %.3f 秒（%s）", _built, " / ".join(_marks))
+        except Exception:  # noqa: BLE001, S110 - 日志本身失败不能影响设置页
+            pass
+
+        def _load_live_info():
+            info = get_json(QUEUE + "/live/source", timeout=1.0) or {}
+            screens = get_json(QUEUE + "/screen/screens", timeout=1.0) or {}
+            return info, screens
+
+        def _apply_live_info(result, error=None):
+            """后台拉到再回填：窗口已经关了或出错就什么都不动。"""
+            if error is not None or not result or not dialog.isVisible():
+                return
+            info, _screens = result
+            origin["mode"] = str(info.get("mode") or "")
+            origin["douyin_room"] = str(info.get("douyin_room") or "")
+            origin["bilibili_room"] = str(info.get("bilibili_room") or "")
+            index = mode.findData(origin["mode"] or "douyin")
+            if index >= 0:
+                mode.setCurrentIndex(index)
+            douyin_room.setText(origin["douyin_room"])
+            if info.get("bilibili_room"):
+                bili_room.setText(origin["bilibili_room"])
+
+        # ---- 运行状态：只读「现在实际在跑什么」，放左列和「状态信息」同列 ----
+        # 2026-11-12 从「模型设置」挪过来：这两行不能改，只用来核对，
+        # 和可配置的下拉混在一张卡里反而看不出哪些是能动的。
+        add_section("运行状态", column="left")
+        # 2026-11-13：去掉「实际在用」「正在播放」「AstrBot 插件」——这些要么在别处有，
+        # 要么没有观察价值；改成采集/识别/屏幕这些真正需要盯的运行状态。
+        status_labels: dict = {}
+
+        def _status_line(key: str, title: str, text: str = "读取中…") -> QLabel:
+            label = _readonly(text)
+            label.setWordWrap(True)
+            add_row(title, label)
+            status_labels[key] = label
+            return label
+
+        _status_line("capture", "弹幕采集")
+        _status_line("source", "直播源")
+
+        # 麦克风：只显示状态（2026-11-13 用户要求删掉开关，免得占地方又突兀）
+        mic_status = _readonly("读取中…")
+        add_row("麦克风", mic_status)
+        # 2026-11-14 用户要求：优先级说明挂在「麦克风」下面，不再单开「语音识别」一行
+        try:
+            add_note(self._asr_route_note("mic"))
+        except Exception as error:  # noqa: BLE001 - 自检失败也要说明
+            log.warning("[设置] 麦克风识别说明生成失败：%s", error)
+        _status_line("tts", "语音合成")
+        _status_line("screen", "屏幕识别")
+        _status_line("desktop", "电脑声音")
+        try:
+            add_note(self._asr_route_note("desktop"))
+        except Exception as error:  # noqa: BLE001
+            log.warning("[设置] 电脑声音识别说明生成失败：%s", error)
+
+        def _refresh_runtime_status() -> None:
+            def _set(key: str, text: str) -> None:
+                """写一行状态；那一行被删了就跳过，不能因为 KeyError 卡住后面所有行。"""
+                label = status_labels.get(key)
+                if label is not None:
+                    label.setText(text)
+
+            def call():
+                return {"health": get_json(QUEUE + "/health"),
+                        "live": get_json(QUEUE + "/live/source"),
+                        "asr": get_json(QUEUE + "/asr/state"),
+                        "screen": get_json(QUEUE + "/screen/vision")}
+
+            def done(result, error):
+                if error is not None or not result:
+                    for key in ("capture", "source", "asr", "tts", "screen", "desktop"):
+                        label = status_labels.get(key)
+                        if label is not None:
+                            label.setText("读不到（中台没响应）")
+                    return
+                health = result.get("health") or {}
+                live = result.get("live") or {}
+                asr = result.get("asr") or {}
+                screen = result.get("screen") or {}
+
+                alive = bool(live.get("douyin_on"))
+                age = health.get("last_event")
+                tail = f" · {float(age):.0f}s" if isinstance(age, (int, float)) and age >= 0 else ""
+                _set("capture", ("运行中" + tail) if alive else "没在跑")
+                mode = str(live.get("mode") or "")
+                _set("source", {"douyin": "只播抖音", "bilibili": "只播B站",
+                                "both": "双平台"}.get(mode, mode or "-"))
+
+                # 麦克风：开关关着就写「识别关闭」；开着看最近有没有声（阈值 5 秒）
+                # mic_speaking 是「适配器在播语音」，不能当主播说话用；
+                # 这里用 mic_age（最近一次有声音距今），1.5 秒内算有声音，否则无声音。
+                # 用 mic_listen 暴露的实时电平判断：≥0.0025 且 2 秒内有更新算有声音
+                level = asr.get("level")
+                level_age = asr.get("level_age")
+                loud = (isinstance(level, (int, float)) and level >= 0.0025
+                        and isinstance(level_age, (int, float)) and level_age <= 2.0)
+                if not health.get("mic_on"):
+                    mic_status.setText("麦克风关闭")
+                else:
+                    mic_status.setText("有声音" if loud else "无声音")
+
+                # 2026-11-14：「语音识别」行已并入麦克风的说明，这里不再单独写一行
+                count = health.get("tts_count")
+                health.get("tts_at_age")
+                tts = f"{int(count)} 句" if isinstance(count, (int, float)) else "空闲"
+                _set("tts", tts)
+                int(screen.get("frames") or 0)
+                calls = int(screen.get("calls") or 0)
+                _set("screen", 
+                    ("开启" if screen.get("enabled") else "关闭") + f" · {calls} 次")
+                _set("desktop", "采集中" if health.get("desktop_on") else "未开启")
+
+            self._run_bg(call, done)
+
+        _refresh_runtime_status()
+        _runtime_timer = QTimer(dialog)
+        _runtime_timer.timeout.connect(_refresh_runtime_status)
+        _runtime_timer.start(3000)
+
+        # 直播源信息放后台拉：窗口先出来，拉到再回填，绝不阻塞主线程
+        self._run_bg(_load_live_info, _apply_live_info)
+        # 打开后的前 300 毫秒控件还在设初值，过了这段才把用户改动算数
+        QTimer.singleShot(300, lambda: _armed.update(on=True))
+        # 设置窗口开着的时候别再停封面/歌词的定时器：一停用户就以为界面卡死了
+        try:
+            dialog.exec()
+        finally:
+            # 关掉以后别让主题刷新再去碰它（对象已消失）
+            self._settings_dialog = None
+
+    def open_theme_dialog(self):
+        try:
+            from lib import float_style
+            float_bg = float_style.read()
+        except Exception:  # noqa: BLE001
+            float_bg = "card"
+        dialog = ThemeDialog(self, ACCENT, CARD_ALPHA, CHAT_FONT, COVER_MODE, float_bg,
+                             follow_cover=bool(getattr(self, "_follow_cover", False)))
+        # 2026-11-12：主题页以前是方角 + 系统标题栏，跟主界面不是一套长相。
+        # 套上设置页同款外壳（透明背景 + 自绘圆角白底 + 无边框 + 可拖动）;
+        # 它有「取消/保存」，去掉标题栏也不影响关闭。
+        from console_shell import attach_card_shell
+
+        attach_card_shell(dialog)
+        if dialog.exec() == QDialog.Accepted and dialog.result:
+            self.apply_theme(dialog.result)
+
+    def _apply_cover_theme(self, image) -> None:
+        """开了「跟随封面换色」就按封面主色换主题色。
+
+        只换强调色，别的主题项（背景图、字号、悬浮窗）原样带过去，
+        否则 apply_theme 的缺省会把它们清空。
+        """
+        if not getattr(self, "_follow_cover", False):
+            return
+        try:
+            from lib import cover_color
+
+            color = cover_color.accent_for_image(image)
+            name = color
+        except Exception as error:  # noqa: BLE001 - 取色失败就维持当前主题
+            log.warning("[主题] 封面取色失败：%s", error)
+            return
+        if not color or str(color).lower() == str(ACCENT).lower():
+            return
+        self.apply_theme({"accent": color, "bg_image": BG_IMAGE, "cover_mode": COVER_MODE,
+                          "card_alpha": CARD_ALPHA, "chat_font": CHAT_FONT,
+                          "follow_cover": True})
+        log.info("[主题] 跟随封面换成 %s（%s）", name, color)
+
+    def _repaint_accent(self) -> None:
+        """换色后把已经建好的控件重画一遍。
+
+        自绘控件（服务灯、开关、标题栏）是在 paint 时才读 state.ACCENT，所以 update()
+        就够；服务灯还要按当前状态重设一次颜色。以前换主题只重设了窗口样式表，
+        已经画出来的灯/按钮要等下一次状态刷新才变色（2026-11-10 用户反馈）。
+        """
+        # 设置对话框开着的时候也要换色：它是独立窗口，自己带一份样式表
+        dialog = getattr(self, "_settings_dialog", None)
+        if dialog is not None:
+            try:
+                dialog.setStyleSheet(self._settings_qss())
+                dialog.update()
+            except Exception as error:  # noqa: BLE001 - 重刷失败不影响主窗换色
+                log.warning("[主题] 重刷设置对话框失败：%s", error)
+        try:
+            for row in getattr(self, "rows", []):
+                row.set_running(bool(getattr(row, "running", False)))
+        except Exception as error:  # noqa: BLE001 - 重设失败不影响换色本身
+            log.warning("[主题] 重画服务行失败：%s", error)
+        # 统一走 lib.qt_repaint：QListView 这类 item view 的 update() 不接受无参调用，
+        # 以前直接 widget.update() 会抛 TypeError，把 apply_theme 后半段（含存盘）打断
+        try:
+            from lib import qt_repaint
+
+            qt_repaint.repaint_all(self.findChildren(QWidget))
+        except Exception as error:  # noqa: BLE001 - 重画失败不影响换色本身
+            log.warning("[主题] 批量重画失败：%s", error)
+        self.update()
+
+    def _watch_theme_file(self) -> None:
+        """主题文件被别处改了就自己跟上（跟随封面换色、另一个窗口写主题）。
+
+        以前只有点「主题设置」或者封面到达时才 apply_theme，别处改了要等下一首歌/下一次
+        保存才生效；现在每秒比一次 accent，变了立刻重画全窗和子控件。
+        """
+        try:
+            from lib import theme as _theme
+
+            accent = str(_theme.accent() or "")
+        except Exception:  # noqa: BLE001 - 读不到主题就什么都不做
+            return
+        if not accent or accent.lower() == str(ACCENT).lower():
+            return
+        self.apply_theme({"accent": accent, "bg_image": BG_IMAGE,
+                          "cover_mode": COVER_MODE, "card_alpha": CARD_ALPHA,
+                          "chat_font": CHAT_FONT,
+                          "follow_cover": bool(getattr(self, "_follow_cover", False))})
+
+    def apply_theme(self, data: dict) -> None:
+        """应用主题：颜色、白底透明度、背景图、封面样式、记事本字号。"""
+        global ACCENT, BG_IMAGE, COVER_MODE, CARD_ALPHA, CHAT_FONT, STYLE
+        ACCENT = str(data.get("accent") or ACCENT)
+        BG_IMAGE = str(data.get("bg_image") or "")
+        COVER_MODE = str(data.get("cover_mode") or COVER_MODE)
+        CARD_ALPHA = int(data.get("card_alpha") or CARD_ALPHA)
+        CHAT_FONT = float(data.get("chat_font") or CHAT_FONT)
+        # 同步一份给 console_state：拆出去的控件读的是那一份（P7）
+        state.THEME = dict(data)
+        state.apply(accent=ACCENT, card_alpha=CARD_ALPHA, chat_font=CHAT_FONT,
+                    cover_mode=COVER_MODE, bg_image=BG_IMAGE)
+        STYLE = STYLE_TEMPLATE.replace("#0071e3", ACCENT)
+        STYLE = STYLE.replace(
+            "QFrame#card { background: #ffffff;",
+            f"QFrame#card {{ background: rgba(255,255,255,{CARD_ALPHA});")
+        self.setStyleSheet(STYLE)
+        # 注意：重画/广播放在函数最后（存盘之后）。以前放在这里，item view 的 update()
+        # 一抛异常就把后面 save_theme() 跳过了，主题文件停在旧色（2026-11-10 实机）。
+        self._bg_pixmap = QPixmap(BG_IMAGE) if BG_IMAGE and os.path.isfile(BG_IMAGE) else None
+        if "follow_cover" in data:
+            self._follow_cover = bool(data["follow_cover"])
+        save_theme({"accent": ACCENT, "bg_image": BG_IMAGE, "cover_mode": COVER_MODE,
+                    "card_alpha": CARD_ALPHA, "chat_font": CHAT_FONT,
+                    "follow_cover": bool(self._follow_cover)})
+        # 悬浮窗背景：两个悬浮窗都读这一份文件，写进去它们自己 1 秒内换肤
+        if data.get("float_bg"):
+            try:
+                from lib import float_style
+                float_style.write(str(data["float_bg"]))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        # 背景透明度：同一个 float_style.json 的 opacity，两个悬浮窗一起跟
+        if data.get("float_opacity") is not None:
+            try:
+                from lib import float_style
+                float_style.write_opacity(int(data["float_opacity"]))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        if hasattr(self, "_accent_dots_widgets"):
+            self._accent_dots(ACCENT)
+        if hasattr(self, "ambient_toggle"):
+            self._style_ambient(self.ambient_toggle.isChecked())
+        if hasattr(self, "cover_buttons"):
+            self._sync_cover_buttons()
+        # 封面样式变了必须立刻重画一次：圆形模式有 33ms 旋转定时器在刷新，
+        # 方形模式那支定时器直接返回，不重画的话画面会一直停在上一帧的圆图，
+        # 看起来就像「切不回方形、卡住了」。
+        try:
+            source = getattr(self, "_cover_source", None)
+            if source is not None and not source.isNull() and hasattr(self, "cover"):
+                self.cover.setPixmap(self._rounded_cover(source))
+        except Exception:  # noqa: BLE001, S110
+            pass
+        # 进度条是自己带样式表的控件，不会跟全局 QSS 走，换主题必须单独重刷一次。
+        # 之前只在 _apply_accent（动画那条路）里刷，而主题对话框走的是 apply_theme，
+        # 所以换完色进度条还是老的。
+        if hasattr(self, "progress"):
+            self.progress.setStyleSheet(self._progress_style(ACCENT))
+        # 上一首 / 播放暂停 / 下一首 三个图标都按主题色重刷
+        if getattr(self, "transport_buttons", None):
+            playing = bool(self._now.get("playing")) and not self._now.get("paused")
+            has_song = bool(self._now.get("song"))
+            icons = {
+                "prev": QStyle.SP_MediaSkipBackward,
+                "play": QStyle.SP_MediaPause if (has_song and playing) else QStyle.SP_MediaPlay,
+                "next": QStyle.SP_MediaSkipForward,
+            }
+            for key, standard in icons.items():
+                button = self.transport_buttons.get(key)
+                if button is not None:
+                    button.setIcon(self._transport_icon(standard))
+        # 最后才重画：存盘、悬浮窗样式、进度条、图标都已完成，重画失败也不影响落盘
+        try:
+            self._repaint_accent()
+        except Exception as error:  # noqa: BLE001 - 重画失败不影响已经生效的换色
+            log.warning("[主题] 重画失败：%s", error)
+        self.update()
+        # 广播一次「主题变了」：控制台、播放器悬浮、对话悬浮在同一刻换色，
+        # 不再各自等 40ms/400ms/1s 的轮询（2026-11-10 用户要求「同时」）。
+        try:
+            from lib import theme_bus
+
+            theme_bus.broadcast()
+        except Exception as error:  # noqa: BLE001 - 广播失败时各窗口还有轮询兜底
+            log.warning("[主题] 广播失败：%s", error)
+
+    def _clamp_pos(self, x: int, y: int):
+        """把窗口夹回可见屏幕，换过显示器也不会跑到屏幕外。"""
+        from PySide6.QtGui import QGuiApplication as _QGui
+        for screen in _QGui.screens():
+            geo = screen.availableGeometry()
+            if geo.contains(x + 40, y + 40):
+                return x, y
+        geo = _QGui.primaryScreen().availableGeometry()
+        x = max(geo.left(), min(x, geo.right() - self.width()))
+        y = max(geo.top(), min(y, geo.bottom() - self.height()))
+        return x, y
+
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if self.isVisible():
+            self._save_pos()
+
+    def hideEvent(self, event):
+        self._save_pos()
+        super().hideEvent(event)
+
+
+    #: 开程序时要确认在跑的核心服务端口；缺哪个就拉起整套启动脚本（它只补没起的）
+    CORE_PORTS = (8897, 9880, 7897, 3003, 3333, 6186)
+
+    def after_services_ready(self) -> None:
+        """等播放链路（8897 中台 + 3003 网易云）通了再做启动动作。
+
+        以前是固定延时 2.5 秒 / 3.5 秒：机器慢的时候服务还没起就抢跑，
+        机器快的时候白等。现在改成每秒探一次端口，就绪立刻做，最多等 90 秒。
+        """
+        from lib import service_priority
+
+        state = {"tries": 0}
+
+        def tick() -> None:
+            from lib import service_health
+
+            state["tries"] += 1
+            ready = service_priority.ready(
+                lambda port: service_health.port_alive(port, timeout=0.3))
+            if not ready and state["tries"] <= 90:
+                return
+            timer.stop()
+            if not ready:
+                log.warning("[启动] 90 秒没等到播放链路，仍按现状推麦克风/采集")
+            self.sync_mic_state()
+            self.start_captures_on_boot()
+            log.info("[启动] 服务就绪（第 %d 秒），麦克风与采集已跟进", state["tries"])
+
+        timer = QTimer(self)
+        timer.timeout.connect(tick)
+        timer.start(1000)
+        tick()
+
+    def start_captures_on_boot(self) -> None:
+        """开程序时按当前直播模式把采集进程拉起来（模式以中台 /live/source 为准）。"""
+        def work() -> None:
+            mode = ""
+            try:
+                info = get_json(QUEUE + "/live/source") or {}
+                mode = str(info.get("mode") or "")
+            except Exception as error:  # noqa: BLE001 - 读不到模式就按「都该采」处理
+                log.warning("[采集] 读直播模式失败：%s", str(error)[:60])
+            try:
+                import capture_supervisor
+
+                started = capture_supervisor.start_for_mode(mode or None)
+                if started:
+                    log.info("[采集] 按模式 %s 启动：%s", mode or "全部", started)
+                else:
+                    # 空列表有两种意思：本来就在跑，或者当前配置下压根不该跑（没填房间号）。
+                    # 以前一律写成「都已在跑」，新装没配房间号时日志会骗人（2026-11-13 部署实测）。
+                    state = capture_supervisor.state()
+                    wanted = [k for k, v in state.items()
+                              if v.get("want") and (not mode or mode in (k, "both"))]
+                    idle = [k for k in wanted if not state[k].get("alive")]
+                    if idle:
+                        log.warning("[采集] %s 没有启动：房间号没填或启动失败"
+                                    "（/live/source 的 douyin_on 会是 false）", "、".join(idle))
+                    elif wanted:
+                        log.info("[采集] 模式 %s 对应的采集都已在跑", mode or "全部")
+                    else:
+                        log.warning("[采集] 没填房间号，采集不会启动：先到「设置 → 状态信息」填房间号")
+            except Exception as error:  # noqa: BLE001 - 拉不起来只记日志，不影响界面
+                log.warning("[采集] 启动失败：%s", str(error)[:80])
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def ensure_services_started(self) -> None:
+        """开控制台时把没启动的服务拉起来，已经在跑的不碰。
+
+        只关控制台、服务还热跑时，下次开程序要能自动补上关掉的那几个。
+        """
+        try:
+            from lib import service_health
+
+            missing = [port for port in self.CORE_PORTS
+                       if not service_health.port_alive(port, timeout=0.3)]
+        except Exception as error:  # noqa: BLE001 - 探测失败就当全部缺失
+            log.warning("[启动] 端口探测失败：%s", error)
+            missing = list(self.CORE_PORTS)
+        if not missing:
+            log.info("[启动] 服务都在跑，不用拉起")
+            return
+        log.info("[启动] 有 %d 个端口没起，拉起缺失的服务：%s", len(missing), missing)
+
+        def work() -> None:
+            try:
+                import subprocess
+
+                from console_state import STARTUP_TARGET
+
+                if not os.path.isfile(STARTUP_TARGET):
+                    log.warning("[启动] 找不到启动脚本：%s", STARTUP_TARGET)
+                    return
+                subprocess.Popen(
+                    [sys.executable, "-X", "utf8", STARTUP_TARGET],
+                    cwd=os.path.dirname(STARTUP_TARGET),
+                    creationflags=0x00000008,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL)
+            except Exception as error:  # noqa: BLE001 - 拉不起来只记日志
+                log.warning("[启动] 拉起服务失败：%s", error)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _quit_app(self) -> None:
+        """托盘退出：先把「到点强退」挂上，再收托盘、退事件循环。
+
+        为什么先挂强退：以前用 QTimer.singleShot(400, os._exit) 兜底，可一旦
+        app.quit() 让事件循环先结束，这个定时器就永远不会触发；只要有非 daemon
+        线程没退，进程就一直挂着，表现为「点了退出，窗口没了但程序还在」。
+        用独立线程定时，和 Qt 的事件循环彻底解耦。
+        """
+        # 退出只停直播行为 + 暂停音乐，服务和采集一律留着（热启动，改了设置好试）
+        # pause 带上 from_exit：中台下次启动会自动恢复背景歌单，不用等控制台补发 resume
+        for path in ("/live/off", "/ambient/pause", "/playback/stop"):
+            try:
+                payload = b'{"from_exit": true}' if path == "/ambient/pause" else b"{}"
+                request = urllib.request.Request(
+                    QUEUE + path, data=payload,
+                    headers={"Content-Type": "application/json"}, method="POST")
+                urllib.request.urlopen(request, timeout=2).read()
+            except Exception:  # noqa: BLE001, S110 - 退出时接口不通也要继续退
+                pass
+        log_action("退出程序", True, "只停直播行为和音乐，服务保留")
+        log.info("[退出] 服务保持运行，只停了直播行为和音乐播放")
+        # 退出前顺手备份数据：backup.run() 自带 24 小时限流，不会每次开关都堆一份
+        try:
+            import backup
+            info = backup.run()
+            if info.get("saved"):
+                log.info(f"[备份] 退出前已备份：{'、'.join(info['saved'])}")
+        except Exception as error:  # noqa: BLE001 - 备份失败不能挡住退出
+            log.warning(f"[备份] 退出前备份失败：{error}")
+        threading.Timer(0.8, lambda: os._exit(0)).start()
+        # 退出就把所有悬浮窗带走，不留孤儿窗口
+        try:
+            self._close_all_floats()
+        except Exception:  # noqa: BLE001, S110
+            pass
+        try:
+            self._save_pos()
+        except Exception:  # noqa: BLE001, S110
+            pass
+        try:
+            if hasattr(self, "tray"):
+                self.tray.hide()
+        except Exception:  # noqa: BLE001, S110
+            pass
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001, S110
+            pass
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+
+    def _show_from_tray(self):
+        """从托盘把控制台叫到最前面。"""
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _fit_once(self):
+        """显示后按真实内容量一次卡片高度，左右列取较大的那个，量完锁死。"""
+        if getattr(self, "_fit_done", False):
+            return
+        self._fit_done = True
+        self._fit_cover()
+        # 封面刚用 setFixedSize 定下来，布局最小尺寸还是旧值；等这一轮事件处理完再量，
+        # 否则窗口会矮 80 像素，封面被挤进歌名/按钮区 —— 看着就是播放器在缩放。
+        QTimer.singleShot(0, self._fit_apply)
+        # 再补一次：字体/首次排版有时要几百毫秒才稳定，第二次只会在还需要加高时生效
+        QTimer.singleShot(600, self._fit_apply)
+
+    def _fit_apply(self):
+        for layout in (self.player_card.layout(), self.left_col.layout(), self.layout()):
+            if layout is not None:
+                layout.invalidate()
+                layout.activate()
+        need = self.layout().minimumSize().height() + 16
+        # 上限 1024：1080p 屏幕（可用高度约 1032）还留 8 像素余量，再高底栏会被任务栏吃掉
+        need = max(760, min(1024, need))
+        if abs(need - self.height()) > 2:
+            self.setFixedSize(self._fixed_width, need)
+            self._fixed_size = QSize(self._fixed_width, need)
+
+
+
+
+
+    def _line(self):
+        line = QFrame()
+        line.setFixedHeight(1)
+        line.setMaximumHeight(1)
+        line.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        line.setStyleSheet("background:#e5e5ea;")
+        return line
+
+
+
+
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # 任何外力（拖拽、贴边、系统缩放）想让窗口变大小，都按回去
+
+        try:
+            with open(os.path.join(HERE, "data", "window_size.log"), "a", encoding="utf-8") as handle:
+                handle.write(f"{time.strftime('%H:%M:%S')} resize {self.width()}x{self.height()} "
+                             f"q={event.size().width()}x{event.size().height()}\n")
+        except OSError:
+            pass
+        self._fit_cover()
+
+    # 背景歌单
+
+
+
+
+
+
+
+
+
+
+
+
+    def _bounce_dot(self, dot, base=26):
+        """色点弹一下，牌子常见的那个回弹效果。"""
+        from PySide6.QtCore import QVariantAnimation
+
+        anim = QVariantAnimation(self)
+        anim.setDuration(260)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+
+        def frame(value):
+            import math
+            grow = math.sin(math.pi * float(value)) * 9
+            size = int(base + grow)
+            dot.setFixedSize(size, size)
+            dot.setStyleSheet(
+                f"QPushButton{{background:{dot.property('accentColor')};"
+                f"border:2px solid #1d1d1f;border-radius:{size // 2}px;}}")
+
+        anim.valueChanged.connect(frame)
+        anim.finished.connect(lambda: dot.setFixedSize(base, base))
+        anim.start(QVariantAnimation.DeleteWhenStopped)
+
+
+    def _apply_accent(self, color):
+        """把强调色套到所有控件上（动画每一帧都会调一次）。"""
+        global ACCENT
+        if isinstance(color, QColor):
+            color = color.name()
+        ACCENT = color
+        state.apply(accent=color)      # 控件读 console_state 里的那一份
+        self.setStyleSheet(STYLE_TEMPLATE.replace("#0071e3", color))
+        if hasattr(self, "progress"):
+            self.progress.setStyleSheet(self._progress_style(color))
+        for widget in self.findChildren(ToggleSwitch):
+            widget.update()
+        for row in getattr(self, "rows", []):
+            row.set_running(service_running(row.item))
+        self.update()
+
+    def set_accent(self, color):
+        """换主题色：从当前色平滑过渡到新色，选中的圆点放大。"""
+        from PySide6.QtCore import QEasingCurve, QVariantAnimation
+
+        THEME["accent"] = color
+        save_theme(THEME)
+        self._accent_dots(color)
+        animation = QVariantAnimation(self)
+        animation.setDuration(220)
+        animation.setStartValue(QColor(ACCENT))
+        animation.setEndValue(QColor(color))
+        animation.setEasingCurve(QEasingCurve.InOutQuad)
+        animation.valueChanged.connect(self._apply_accent)
+        animation.finished.connect(lambda: self._apply_accent(color))
+        animation.start(QVariantAnimation.DeleteWhenStopped)
+        self._accent_anim = animation
+
+    def _accent_dots(self, color):
+        """选中色点放大到 26，其余 18；边框黑白区分。"""
+        for dot in getattr(self, "_accent_dots_widgets", []):
+            chosen = dot.property("accentColor") == color
+            dot.setFixedSize(22, 22)
+            dot.setStyleSheet(
+                f"QPushButton{{background:{dot.property('accentColor')};border:2px solid "
+                f"{'#1d1d1f' if chosen else '#ffffff'};border-radius:11px;}}")
+
+    def pick_bg(self):
+        from PySide6.QtWidgets import QFileDialog
+        path, _ = QFileDialog.getOpenFileName(self, "选一张背景图", "",
+                                              "图片 (*.png *.jpg *.jpeg *.webp *.bmp)")
+        if not path:
+            return
+        THEME["bg_image"] = path
+        save_theme(THEME)
+        self._bg_pixmap = QPixmap(path)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        rect = self.rect()
+        # 0.5px 内缩：把圆角边缘落在像素中心，抗锯齿才不会被窗口边缘裁掉
+        from PySide6.QtCore import QRectF
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 18, 18)
+        painter.setClipPath(path)
+        pix = getattr(self, "_bg_pixmap", None)
+        if pix is not None and not pix.isNull():
+            scaled = pix.scaled(self.size(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+            x = max(0, (scaled.width() - self.width()) // 2)
+            y = max(0, (scaled.height() - self.height()) // 2)
+            painter.drawPixmap(0, 0, scaled.copy(x, y, self.width(), self.height()))
+            painter.fillPath(path, QColor(255, 255, 255, 232))
+        else:
+            painter.fillPath(path, QColor("#f2f2f7"))
+        # 1px 发丝边：盖住最外圈半透明像素，圆角看起来干净不毛糙
+        painter.setClipping(False)
+        painter.setPen(QPen(QColor(0, 0, 0, 14), 1))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(path)
+        painter.end()
+        super().paintEvent(event)
+
+    def save(self):
+        settings.set("song.require_gift", bool(self.require_gift.isChecked()))
+        settings.set("song.moderator_free", bool(self.moderator_free.isChecked()))
+        settings.set("gift.thanks_voice", bool(self.gift_voice.isChecked()))
+        try:
+            settings.set("song.cost", int(self.cost_label.text() or 0))
+            save_reply_voice(bool(self.reply_voice.isChecked()))
+            save_mic_enabled(bool(self.mic_enabled.isChecked()))
+            post_json(QUEUE + "/ambient", {"enabled": bool(self.ambient_toggle.isChecked())})
+            saved = {"gift_thanks_voice": settings.get("gift.thanks_voice")}
+            if hasattr(self, "status"):
+                self._set_status("已保存")
+            rows = [
+                ("语音回复", "开" if self.reply_voice.isChecked() else "关"),
+                ("读麦克风", "开" if self.mic_enabled.isChecked() else "关"),
+                ("背景歌单", self.status.text().replace("背景歌单：", "") or "未选择"),
+                ("背景歌单自动播放", "开" if self.ambient_toggle.isChecked() else "关"),
+                ("播放方式", {"random": "随机", "order": "顺序", "loop": "循环"}.get(
+                    getattr(self, "_mode", "random"), "随机")),
+                ("唱歌必须送礼物", "开" if saved.get("require_gift") else "关"),
+                ("房管点歌免单", "开" if saved.get("moderator_free") else "关"),
+                ("礼物感谢发语音", "开" if saved.get("gift_thanks_voice") else "关"),
+                ("点歌需要钻石", str(saved.get("song_cost", 10))),
+            ]
+            SaveDialog(self, True, rows).exec()
+        except Exception as error:  # noqa: BLE001
+            if hasattr(self, "status"):
+                self._set_status("保存失败")
+            SaveDialog(self, False, [], str(error)[:200]).exec()
+
+
+
+def _single_instance() -> bool:
+    """命名互斥量：控制台只许开一个。
+
+    2026-11-01 实测同时跑起来两个控制台，关掉其中一个、另一个还在，
+    用户看到的就是「点了退出，程序没退」。
+    """
+    try:
+        import ctypes
+
+        # 必须用 use_last_error=True 再读 get_last_error()：
+        # 直接调 kernel32.GetLastError() 拿的是「线程最后错误码」，
+        # CreateMutexW 之后只要中间插了别的 API 调用就被冲掉，
+        # 结果就是第二个实例判不出重复、真的开出两个窗口（2026-11-06 验收复现）。
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.CreateMutexW(None, False, "pymss_console")
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            ctypes.windll.user32.MessageBoxW(
+                None, "控制台已经开着一个了。\n要重开请先在托盘里退出旧的。",
+                "大肥鱼直播控制台", 0x30)
+            return False
+        globals()["_CONSOLE_MUTEX"] = handle  # 留住句柄，进程退出才释放
+    except Exception:  # noqa: BLE001
+        return True  # 拿不到互斥量就别拦用户
+    return True
+
+
+def _prime_model_choices() -> None:
+    """启动时同步一次 AstrBot 的模型清单：文字/识图/语音识别三个下拉一次填好，之后不再重读。
+
+    用户要求（2026-11-10）：只在应用启动时同步，其他任何时候不重新拉取。
+    读不到就只留「跟 AstrBot 当前默认」一项，不影响启动。
+    """
+    try:
+        from lib import llm_pick
+        from lib import settings as _settings
+    except Exception as error:  # noqa: BLE001 - 导入失败就留默认项
+        log.warning("[设置] 模型清单加载失败：%s", error)
+        return
+    for kind, key in (("chat", "llm.chat_provider"),
+                      ("vision", "vision.provider"),
+                      ("asr", "asr.provider")):
+        try:
+            _settings.SCHEMA[key]["choices"] = llm_pick.startup_choices(kind)
+        except Exception as error:  # noqa: BLE001 - 单个下拉失败不影响其它
+            log.warning("[设置] %s 的模型清单加载失败：%s", key, error)
+    try:
+        # 电脑声音的提供商：空值 = 跟随麦克风，所以第一项单独写清楚。
+        # 以前这里只留一项「跟麦克风一致」，保存时会把真实值（豆包）覆盖成空，流式直接失效。
+        _rows = llm_pick.startup_choices("asr")
+        _settings.SCHEMA["desktop.stt_provider"]["choices"] = (
+            [("", "跟麦克风一致")] + [row for row in _rows if row[0]])
+    except Exception as error:  # noqa: BLE001 - 读不到就只留默认项
+        log.warning("[设置] 电脑声音提供商清单加载失败：%s", error)
+    try:
+        # 语音直连也选提供商（AstrBot 开了 provider_pool=["*"] 时池子里的都能用），
+        # 第一项换成「跟文字聊天」，和「模型总览」里的说法保持一致。
+        chat_rows = llm_pick.startup_choices("chat")
+        _settings.SCHEMA["voice.direct_provider"]["choices"] = (
+            [("", "跟文字聊天（默认）")] + [row for row in chat_rows if row[0]])
+    except Exception as error:  # noqa: BLE001 - 读不到就只留默认项
+        log.warning("[设置] 语音直连模型清单加载失败：%s", error)
+
+
+def _sync_chat_conn() -> None:
+    """启动时把 AstrBot 当前选中的聊天提供商带进「模型与直连」三项。
+
+    只在三项都空的时候带（手填过就不动）：带完这三项就是自填优先，AstrBot 没起也能直连。
+    以后在 AstrBot 里换提供商不会自动跟——要么清空这三项重启，要么直接改这里。
+    """
+    try:
+        from lib import llm_pick
+        from lib import settings as _settings
+    except Exception as error:  # noqa: BLE001 - 读不到就留空，界面会退回 AstrBot
+        log.warning("[设置] 读聊天连接失败：%s", error)
+        return
+    keys = ("llm.base_url", "llm.api_key", "llm.model")
+    try:
+        if all(str(_settings.get(key) or "").strip() for key in keys):
+            return
+        chosen = str(_settings.get("llm.chat_provider") or "")
+        conn = llm_pick.chat_conn(chosen)
+        if not (conn.get("base") and conn.get("key") and conn.get("model")):
+            return
+        _settings.set("llm.base_url", conn["base"])
+        _settings.set("llm.api_key", conn["key"])
+        _settings.set("llm.model", conn["model"])
+        log.info("[设置] 聊天接口已从 AstrBot 带过来：%s（%s）", conn["model"], conn["base"])
+    except Exception as error:  # noqa: BLE001 - 同步失败不影响启动，留空就退回 AstrBot
+        log.warning("[设置] 同步聊天接口失败：%s", str(error)[:80])
+
+
+def main():
+    if not _single_instance():
+        return 0
+    app = QApplication(sys.argv)
+    from lib import qt_quiet
+
+    qt_quiet.install(printer=print)
+    # 把 Qt 自己的警告写进日志：打包版是 windowed，qWarning 默认输出到 stderr（None），
+    # 等于全部丢掉。托盘注册失败这类问题就是靠它才看得到（2026-11-06）。
+    try:
+        from PySide6.QtCore import qInstallMessageHandler
+
+        def _qt_message(mode, context, message):
+            try:
+                log.warning("Qt：%s", message)
+            except Exception:  # noqa: BLE001, S110 - 日志失败不能影响 Qt
+                pass
+
+        qInstallMessageHandler(_qt_message)
+    except Exception:  # noqa: BLE001, S110 - 装不上就算了，别挡启动
+        pass
+    # 有托盘的程序不能让「最后一个窗口关了」直接退出：不然点一下叉、或者某个对话框一收，
+    # 进程就没了，托盘图标也跟着消失（用户说的「托盘又不见了」有一半是这个）。
+    app.setQuitOnLastWindowClosed(False)
+
+    # UI 卡顿留证：主线程只要 3 秒没跑心跳，就把所有线程栈写进日志。
+    # 「从任务栏恢复后拖不动」这种问题，光看日志看不出卡在哪一行，有了栈就能定位。
+    def _install_hang_watch():
+        import faulthandler
+        import threading
+        import time as _time
+
+        beat = {"at": _time.time()}
+
+        def _tick_beat():
+            beat["at"] = _time.time()
+
+        pulse = QTimer()
+        pulse.setInterval(500)
+        pulse.timeout.connect(_tick_beat)
+        pulse.start()
+        globals()["_HANG_PULSE"] = pulse
+
+        def _watch():
+            while True:
+                _time.sleep(1.0)
+                gap = _time.time() - beat["at"]
+                if gap < 3.0:
+                    continue
+                beat["at"] = _time.time()
+                try:
+                    # apppaths 没有 data_dir()，数据目录一直是 app_dir()/data
+                    # （写错过一次：看门狗线程一卡就崩在 AttributeError 上）
+                    with open(os.path.join(_paths.app_dir(), "data", "console_hang.log"), "a",
+                              encoding="utf-8") as handle:
+                        handle.write("{} UI 线程卡了 {:.1f} 秒，栈：\n".format(_time.strftime("%Y-%m-%d %H:%M:%S"), gap))
+                        faulthandler.dump_traceback(file=handle, all_threads=True)
+                except OSError:
+                    pass
+
+        threading.Thread(target=_watch, daemon=True, name="ui-hang-watch").start()
+
+    try:
+        from lib import apppaths as _paths
+
+        _install_hang_watch()
+    except Exception:  # noqa: BLE001, S110 - 看门狗装不上不能挡启动
+        pass
+    # 提示框是独立的顶层窗口，不吃主窗口的样式表；在应用层给它定一次白底，
+    # 否则在这套半透明窗口上会显示成一块纯黑（2026-11-04 用户反馈）。
+    app.setStyleSheet(
+        "QToolTip { background:#ffffff; color:#1d1d1f; border:1px solid #e2e2e8;"
+        " border-radius:6px; padding:6px 9px; font-size:11pt;"
+        " font-family:'Alibaba PuHuiTi','Microsoft YaHei'; }"
+        # 右键菜单兜底：任何窗口弹出来的菜单都白底，别透出后面的内容
+        "QMenu { background:#ffffff; border:1px solid #e2e2e8; padding:6px; }"
+        "QMenu::item { padding:5px 18px; border-radius:5px; color:#1d1d1f; }"
+        "QMenu::item:selected { background:#e8f5f2; color:#1d1d1f; }")
+    try:
+        import fonts
+        app.setFont(fonts.base_font(10.5))
+    except Exception as error:  # noqa: BLE001 - 字体缺失就用默认，但要留一行
+        print(f"[控制台] 字体加载失败，用默认字体：{str(error)[:60]}", flush=True)
+    # 启动时把现有开关文件同步进设置注册表（只补没改过的项）
+    try:
+        from lib import settings as _settings
+        _settings.import_legacy()
+    except Exception as error:  # noqa: BLE001 - 导入失败不挡界面，留一行日志
+        print(f"[控制台] 旧设置导入失败：{str(error)[:60]}", flush=True)
+    _prime_model_choices()
+    _sync_chat_conn()
+    window = Console()
+    window.show()
+    # 开控制台就把没在跑的服务补起来：
+    # 先让窗口画出来，1.5 秒后再去查端口、拉起缺失的，界面不卡。
+    _QTimer_boot = __import__("PySide6.QtCore", fromlist=["QTimer"]).QTimer
+    _QTimer_boot.singleShot(1500, window.ensure_services_started)
+    # 等播放链路（8897 + 3003）真就绪再推麦克风、起采集，不再靠固定延时
+    _QTimer_boot.singleShot(2000, window.after_services_ready)
+    # 首次启动自检：等服务起来、界面稳定后再跑，避免和启动期的网络请求抢时间
+    _QTimer_boot.singleShot(4000, window.refresh_setup_state)
+    # 首次运行向导：只在真·第一次跑时弹一次（data 下没有 setup_state.json），
+    # 弹之前先写标记，关掉/配完都不会再自动弹（2026-11-13 用户要求）。
+    _QTimer_boot.singleShot(6000, window.maybe_show_first_run_wizard)
+    # 调测入口：设了 DSH_OPEN_SETTINGS=1 就启动 3 秒后自动打开设置页，
+    # 用来量「打开设置要多久」而不用手点（手动点总点不中那个齿轮）。
+    if os.environ.get("DSH_OPEN_SETTINGS") == "1":
+        from PySide6.QtCore import QTimer as _AutoQTimer
+
+        _AutoQTimer.singleShot(3000, window.open_settings_dialog)
+    # 调测入口：DSH_OPEN_THEME=1 直接开主题页（那个按钮是图标，脚本点不到）
+    if os.environ.get("DSH_OPEN_THEME") == "1":
+        from PySide6.QtCore import QTimer as _ThemeQTimer
+
+        _ThemeQTimer.singleShot(3000, window.open_theme_dialog)
+    # 调测入口：DSH_OPEN_WIZARD=1 就在主界面上直接开向导，不用手点设置页
+    if os.environ.get("DSH_OPEN_WIZARD") == "1":
+        from PySide6.QtCore import QTimer as _WizQTimer2
+
+        _WizQTimer2.singleShot(3000, window.open_setup_wizard)
+    # 窗口已经画出来了，再放开正常超时；首帧之前 get_json 只等 0.08 秒，
+    # 这样中台没起时不会再拿 2 秒 × 6 个请求去换一个 13 秒的冷启动。
+    import console_helpers as _helpers
+    from PySide6.QtCore import QTimer as _QTimer
+
+    _QTimer.singleShot(0, _helpers.finish_boot)
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

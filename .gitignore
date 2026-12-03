@@ -1,0 +1,64 @@
+# 运行数据与日志
+data/
+_work/
+*.log
+*.jsonl
+__pycache__/
+*.pyc
+# 第三方/模型/资源：只留图标和文档
+_vendor/
+assets/fonts/
+assets/models/
+assets/model/
+assets/*/
+*.onnx
+*.ort
+*.bin
+*.safetensors
+*.pt
+*.wav
+*.mp3
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.ico
+*.lnk
+*.exe
+*.dll
+*.zip
+*.7z
+*.rar
+*.db
+tests/__pycache__/
+
+# 本地配置（含 key，绝不入库）
+config.json
+
+# 本地备份
+*.bak-*
+backups/
+
+# 图标要进仓库（小体积矢量）
+!assets/icons/
+!assets/icons/*.svg
+
+# 语音模型（体积大，本地自备）
+models/
+
+# 门槛脚本产出（截图和失败日志是运行产物，不进仓库）
+tests/shots/
+tests/logs/
+
+.ruff_cache/
+.pytest_cache/
+*.spec.bak
+build/
+dist/
+
+# 绿色版打包：运行时缓存和产物都很大（各自 400MB+），只在本地生成
+vendor/
+dist-portable/
+version_stamp.json
+dist-update/
+
