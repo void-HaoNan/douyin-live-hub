@@ -3,6 +3,14 @@
 抖音 / B站 直播间的本地中台：收弹幕与互动消息、点歌与播放队列、流式语音、音量管理、屏幕识别，
 再通过 AstrBot 的直播适配器接大模型。只跑在本机，端口 8897 同时提供 HTTP 和 WebSocket。
 
+详细部署（依赖清单、端口、插件安装、验收项）见 [部署指南](docs/部署指南.md)。
+
+## 截图
+
+| 控制台 + 直播采集界面 | 对话与桌宠 |
+|---|---|
+| ![控制台与直播采集界面](docs/images/screenshot-01.png) | ![对话与桌宠](docs/images/screenshot-02.png) |
+
 ## 做什么
 
 - **弹幕与互动**：抖音用 DouyinLiveWebFetcher 直连，B站用 bilibili-api-python 的实时弹幕模块；

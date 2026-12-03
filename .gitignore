@@ -62,3 +62,6 @@ dist-portable/
 version_stamp.json
 dist-update/
 
+# 文档截图要进仓库
+!docs/images/
+!docs/images/*.png
